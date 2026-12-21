@@ -132,6 +132,29 @@ pub fn draw(ui: &mut Ui, state: &mut AppState) {
     let height = ui.height;
     let sidebar_w = sidebar_width(state);
 
+    // Custom theme wallpaper sits behind the translucent custom-theme surfaces.
+    if state.setting("appearance_theme", "catppuccin") == "custom" {
+        if let Some(path) = crate::plugins::custom_wallpaper_render_path(&state.data.settings) {
+            let trans = state
+                .setting("custom_wallpaper_transparency", "15")
+                .parse::<f32>()
+                .unwrap_or(15.0)
+                .clamp(0.0, 100.0);
+            let opacity = 1.0 - trans / 100.0;
+            let req = crate::images::ImageRequest {
+                source: crate::images::ImageSource::File(path),
+                target_w: (width * ui.scale).round().max(1.0) as u32,
+                target_h: (height * ui.scale).round().max(1.0) as u32,
+                radius: 0,
+                round: crate::images::RoundMode::None,
+            };
+            let key = state.images.request(req);
+            if state.images.get(&key).is_some() {
+                ui.image(&mut state.images, &key, Rect::new(0.0, 0.0, width, height), opacity);
+            }
+        }
+    }
+
     // Backing color (titlebar + sidebar + behind main panel corner).
     ui.fill(Rect::new(0.0, 0.0, width, height), theme.sidebar_bg);
     // Main rounded surface starts below the titlebar and right of the sidebar.

@@ -128,7 +128,11 @@ impl Input {
                 self.keys_down.remove(&vk);
             }
             RawEvent::Char(ch) => {
-                self.chars.push(ch);
+                // TranslateMessage also emits WM_CHAR for Backspace/Enter/Tab/Esc;
+                // never let control characters reach text widgets.
+                if !ch.is_control() {
+                    self.chars.push(ch);
+                }
             }
             RawEvent::ImeComp(comp) => {
                 match comp {

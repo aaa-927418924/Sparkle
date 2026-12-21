@@ -90,6 +90,7 @@ pub enum ConfirmAction {
     DeleteCategory(i64),
     DeleteTag(i64),
     DeletePinnedKey(String),
+    DeletePlugin(String),
     PluginsReload,
 }
 
@@ -154,6 +155,8 @@ pub struct NoteEditorState {
     pub scroll: f32,
     pub scroll_x: f32,
     pub cursor: usize,
+    pub sel_anchor: usize,
+    pub dragging: bool,
     pub save_blocked: bool,
 }
 
@@ -188,6 +191,7 @@ pub struct AppState {
     pub plugin_panel_cache: Option<(String, Result<PluginPanel, String>)>,
     pub clip_picker: Option<ClipPickerModal>,
     pub settings_category: String,
+    pub settings_heights: HashMap<String, f32>,
     pub settings_open_select: Option<String>,
     pub settings_status: String,
     pub profile_editing_name: bool,
@@ -394,11 +398,14 @@ pub fn run_app() -> Result<(), String> {
         let class_name = w!("SparkleNativeWindow");
         let title: Vec<u16> = "Sparkle".encode_utf16().chain(std::iter::once(0)).collect();
         let hinstance: HINSTANCE = GetModuleHandleW(None).map_err(|e| e.to_string())?.into();
+        let app_icon = win::create_app_icon();
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             style: CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS,
             lpfnWndProc: Some(wndproc),
             hInstance: hinstance,
+            hIcon: app_icon.unwrap_or_default(),
+            hIconSm: app_icon.unwrap_or_default(),
             lpszClassName: class_name,
             hbrBackground: CreateSolidBrush(COLORREF(0x00312220)),
             hCursor: LoadCursorW(None, IDC_ARROW).map_err(|e| e.to_string())?,
@@ -420,6 +427,12 @@ pub fn run_app() -> Result<(), String> {
             None,
         )
         .map_err(|e| e.to_string())?;
+        if let Some(icon) = app_icon {
+            unsafe {
+                let _ = SendMessageW(hwnd, WM_SETICON, Some(WPARAM(ICON_BIG as usize)), Some(LPARAM(icon.0 as isize)));
+                let _ = SendMessageW(hwnd, WM_SETICON, Some(WPARAM(ICON_SMALL as usize)), Some(LPARAM(icon.0 as isize)));
+            }
+        }
         // Windows 11 rounded corners + dark title bar hint (no-op on older builds).
         unsafe {
             use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND};
@@ -527,6 +540,8 @@ pub fn run_app() -> Result<(), String> {
                 scroll: 0.0,
                 scroll_x: 0.0,
                 cursor: 0,
+                sel_anchor: 0,
+                dragging: false,
                 save_blocked: false,
             },
             notes_status: "active".into(),
@@ -537,6 +552,7 @@ pub fn run_app() -> Result<(), String> {
             plugin_panel_cache: None,
             clip_picker: None,
             settings_category: "general".into(),
+            settings_heights: HashMap::new(),
             settings_open_select: None,
             settings_status: String::new(),
             profile_editing_name: false,
@@ -570,8 +586,7 @@ pub fn run_app() -> Result<(), String> {
         APP_PTR = ptr;
         let app_ref = &mut *ptr;
         app_ref.ui.hwnd = hwnd;
-        let tray_icon = win::create_app_icon();
-        win::tray_add(hwnd, tray_icon);
+        win::tray_add(hwnd, app_icon);
         app_ref.stage_log.push(("app_boxed".into(), (start.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0));
         let _ = DragAcceptFiles(hwnd, true);
         let _ = InvalidateRect(Some(hwnd), None, false);
@@ -873,6 +888,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_LBUTTONDOWN => {
             let (lx, ly) = ((lparam.0 & 0xFFFF) as i16 as i32, ((lparam.0 >> 16) & 0xFFFF) as i16 as i32);
+            let _ = SetFocus(Some(hwnd));
             app.ui.push_raw(RawEvent::MouseDown(0, lx, ly));
             let _ = SetCapture(hwnd);
             let _ = InvalidateRect(Some(hwnd), None, false);
@@ -1015,13 +1031,27 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_SYSCOMMAND => {
-            // Prevent default system menu from showing on Alt+Space for the custom frame,
-            // but keep minimize/maximize/close shortcuts functional.
+            // Allow SC_MOVE / SC_SIZE so the custom caption and resize borders work.
+            // Only swallow the keyboard system menu (Alt+Space).
             let cmd = (wparam.0 & 0xFFF0) as u32;
-            if cmd == SC_MINIMIZE || cmd == SC_MAXIMIZE || cmd == SC_RESTORE || cmd == SC_CLOSE {
-                DefWindowProcW(hwnd, msg, wparam, lparam)
-            } else {
+            if cmd == SC_KEYMENU {
                 LRESULT(0)
+            } else {
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+        }
+        WM_MOUSEACTIVATE => LRESULT(1), // MA_ACTIVATE: activate and still deliver the click
+        WM_NCLBUTTONDBLCLK => {
+            let hit = (wparam.0 & 0xFFFF) as u32;
+            if hit == 2 {
+                if IsZoomed(hwnd).as_bool() {
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                } else {
+                    let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+                }
+                LRESULT(0)
+            } else {
+                DefWindowProcW(hwnd, msg, wparam, lparam)
             }
         }
         crate::win::WM_APP_TRAY => {

@@ -27,6 +27,7 @@ pub enum RoundMode {
 pub enum ImageSource {
     File(PathBuf),
     Remote(String),
+    DataUrl(String),
 }
 
 impl ImageSource {
@@ -34,6 +35,9 @@ impl ImageSource {
         match self {
             ImageSource::File(p) => format!("f:{}", p.to_string_lossy()),
             ImageSource::Remote(u) => format!("r:{u}"),
+            ImageSource::DataUrl(u) => {
+                format!("d:{}:{}", u.len(), &paths::sha256_hex(u.as_bytes())[..16])
+            }
         }
     }
 }
@@ -203,9 +207,42 @@ fn wake_window(hwnd: isize) {
     }
 }
 
+fn decode_base64(input: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let mut buf = 0u32;
+    let mut bits = 0u32;
+    for b in input.bytes() {
+        let v = match b {
+            b'A'..=b'Z' => (b - b'A') as u32,
+            b'a'..=b'z' => (b - b'a' + 26) as u32,
+            b'0'..=b'9' => (b - b'0' + 52) as u32,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' | b'\r' | b'\n' | b' ' | b'\t' => continue,
+            _ => return None,
+        };
+        buf = (buf << 6) | v;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xFF) as u8);
+        }
+    }
+    Some(out)
+}
+
+fn decode_data_url(url: &str) -> Option<Vec<u8>> {
+    let (meta, data) = url.strip_prefix("data:")?.split_once(',')?;
+    if !meta.ends_with(";base64") {
+        return None;
+    }
+    decode_base64(data.trim())
+}
+
 fn fetch_bytes(source: &ImageSource) -> Result<Vec<u8>, String> {
     match source {
         ImageSource::File(path) => std::fs::read(path).map_err(|e| format!("read {}: {e}", path.display())),
+        ImageSource::DataUrl(url) => decode_data_url(url).ok_or_else(|| "invalid data URL".to_string()),
         ImageSource::Remote(url) => {
             let agent = ureq::Agent::config_builder()
                 .timeout_global(Some(Duration::from_secs(15)))
@@ -239,7 +276,7 @@ fn load_and_process(req: &ImageRequest) -> Result<(u32, u32, Vec<u8>), String> {
     // otherwise preserve the source aspect ratio at the requested width.
     let pixels = if req.target_h == 0 {
         let mut resized = image::imageops::resize(&rgba, tw, th, image::imageops::FilterType::Triangle).into_raw();
-        if req.round != RoundMode::None && req.radius > 0 {
+        if req.round == RoundMode::Circle || (req.round != RoundMode::None && req.radius > 0) {
             apply_round_mask(&mut resized, tw, th, req.radius as f32, req.round);
         }
         resized
@@ -260,7 +297,7 @@ fn load_and_process(req: &ImageRequest) -> Result<(u32, u32, Vec<u8>), String> {
             image::imageops::resize(&cropped, tw, th, image::imageops::FilterType::Triangle)
         };
         let mut pixels = resized.into_raw();
-        if req.round != RoundMode::None && req.radius > 0 {
+        if req.round == RoundMode::Circle || (req.round != RoundMode::None && req.radius > 0) {
             apply_round_mask(&mut pixels, tw, th, req.radius as f32, req.round);
         }
         pixels
@@ -337,7 +374,13 @@ fn apply_round_mask(pixels: &mut [u8], w: u32, h: u32, radius: f32, mode: RoundM
 /// Resolve a clip thumbnailUrl (as stored in the DB) to a loadable source.
 pub fn thumbnail_source(url: &str) -> Option<ImageSource> {
     let trimmed = url.trim();
-    if trimmed.is_empty() || trimmed.starts_with("data:") {
+    if let Some(rest) = trimmed.strip_prefix("data:") {
+        if rest.starts_with("image/") && rest.contains(";base64,") {
+            return Some(ImageSource::DataUrl(trimmed.to_string()));
+        }
+        return None;
+    }
+    if trimmed.is_empty() {
         return None;
     }
     if let Some(rest) = trimmed.strip_prefix("/uploads/") {

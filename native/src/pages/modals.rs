@@ -264,17 +264,28 @@ fn draw_project_modal(ui: &mut Ui, state: &mut AppState, escape: bool, w: f32, h
     if save {
         let Some(modal) = state.project_modal.as_ref() else { return };
         let name = modal.name.trim().to_string();
-        if name.is_empty() {
-            if let Some(m) = state.project_modal.as_mut() {
-                m.error = Some("プロジェクト名を入力してください。".into());
-            }
-            return;
-        }
         let description = modal.description.trim().to_string();
-        let desc_opt = if description.is_empty() { None } else { Some(description.as_str()) };
         let res = match modal.project_id {
-            Some(id) => crate::db::update_project(&state.conn, id, Some(&name), desc_opt, None),
-            None => crate::db::create_project(&state.conn, &name, desc_opt).map(|_| ()),
+            Some(id) => {
+                // Empty title on edit reverts to the previous state (no change).
+                if name.is_empty() {
+                    state.project_modal = None;
+                    win::invalidate(ui.hwnd);
+                    return;
+                }
+                // Always pass the description (even empty) so clearing it persists.
+                crate::db::update_project(&state.conn, id, Some(&name), Some(description.as_str()), None)
+            }
+            None => {
+                if name.is_empty() {
+                    if let Some(m) = state.project_modal.as_mut() {
+                        m.error = Some("プロジェクト名を入力してください。".into());
+                    }
+                    return;
+                }
+                let desc_opt = if description.is_empty() { None } else { Some(description.as_str()) };
+                crate::db::create_project(&state.conn, &name, desc_opt).map(|_| ())
+            }
         };
         match res {
             Ok(()) => {
@@ -377,6 +388,11 @@ fn draw_confirm(ui: &mut Ui, state: &mut AppState, escape: bool) {
                 state.reload_data();
             }
             Some(ConfirmAction::DeleteCategory(id)) => {
+                if let Some(cat) = state.data.categories.iter().find(|c| c.id == id) {
+                    if state.home.active_category.as_deref() == Some(cat.name.as_str()) {
+                        state.home.active_category = None;
+                    }
+                }
                 let _ = crate::db::delete_category(&state.conn, id);
                 state.reload_data();
             }
@@ -387,6 +403,13 @@ fn draw_confirm(ui: &mut Ui, state: &mut AppState, escape: bool) {
             Some(ConfirmAction::DeletePinnedKey(key)) => {
                 state.pinned.remove(&key);
                 state.save_ui_state();
+            }
+            Some(ConfirmAction::DeletePlugin(id)) => {
+                match crate::plugins::remove_plugin(&id) {
+                    Ok(()) => state.toast("プラグインを削除しました"),
+                    Err(e) => state.toast(&e),
+                }
+                state.plugin_panel_cache = None;
             }
             Some(ConfirmAction::PluginsReload) => {}
             None => {}
@@ -480,8 +503,8 @@ fn draw_pick_modal(ui: &mut Ui, state: &mut AppState, escape: bool, w: f32, h: f
         ui.stroke(row, 9.0, theme.border, 1.0);
         let thumb = Rect::new(row.x + 8.0, row.y + 7.0, 72.0, 44.0);
         let mut drew = false;
-        if let Some(url) = clip.thumbnail_url.as_deref() {
-            if let Some(src) = crate::images::thumbnail_source(url) {
+        if let Some(url) = clip.thumbnail_source_url() {
+            if let Some(src) = crate::images::thumbnail_source(&url) {
                 let req = crate::images::ImageRequest {
                     source: src,
                     target_w: (72.0 * ui.scale).round() as u32,
@@ -635,8 +658,8 @@ fn draw_clip_picker(ui: &mut Ui, state: &mut AppState, escape: bool, w: f32, h: 
         ui.stroke(cell, 10.0, theme.border, 1.0);
         let img_rect = Rect::new(rx + 8.0, ry + 8.0, 88.0, 50.0);
         let mut drew = false;
-        if let Some(url) = clip.thumbnail_url.as_deref() {
-            if let Some(src) = crate::images::thumbnail_source(url) {
+        if let Some(url) = clip.thumbnail_source_url() {
+            if let Some(src) = crate::images::thumbnail_source(&url) {
                 let req = crate::images::ImageRequest {
                     source: src,
                     target_w: (88.0 * ui.scale).round() as u32,

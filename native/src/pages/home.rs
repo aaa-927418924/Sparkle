@@ -165,7 +165,27 @@ pub fn draw(ui: &mut Ui, state: &mut AppState) {
 
     let search_top = TITLEBAR_H + 28.0;
     let cat_top = search_top + 48.0 + 24.0;
-    let grid_top = cat_top + 40.0 + 28.0;
+    let base_grid_top = cat_top + 40.0 + 28.0;
+    let active_bar_top = cat_top + 40.0 + 16.0;
+    let active_tags_snapshot = state.home.active_tags.clone();
+    let mut active_tag_chips: Vec<(String, f32)> = Vec::new();
+    let mut grid_top = base_grid_top;
+    if !active_tags_snapshot.is_empty() {
+        let mut row_x = 0.0f32;
+        let mut rows = 1usize;
+        for tag in &active_tags_snapshot {
+            let (tw, _) = ui.measure(tag, 13.0, 500, None, false);
+            let pw = (tw + 22.0).max(40.0);
+            if row_x > 0.0 && row_x + pw > content_w {
+                rows += 1;
+                row_x = 0.0;
+            }
+            row_x += pw + 8.0;
+            active_tag_chips.push((tag.clone(), pw));
+        }
+        let bar_h = rows as f32 * 30.0 + (rows.saturating_sub(1)) as f32 * 8.0;
+        grid_top = active_bar_top + bar_h + 20.0;
+    }
 
     let viewport = Rect::new(sidebar_w, TITLEBAR_H, ui_w - sidebar_w, ui_h - TITLEBAR_H);
     let card_px_w = (card_w * ui.scale).round().max(1.0) as u32;
@@ -383,8 +403,53 @@ pub fn draw(ui: &mut Ui, state: &mut AppState) {
                 }
                 need_repaint = true;
             }
+            if resp.right_clicked && *kind == 2 {
+                if let Some(sel) = win::popup_menu(ui.hwnd, &["カテゴリを削除"]) {
+                    if sel == 0 {
+                        if let Some(cat) = state.data.categories.iter().find(|c| &c.name == label) {
+                            state.confirm = Some(crate::app::ConfirmDialog {
+                                title: "カテゴリを削除".into(),
+                                message: format!("カテゴリ「{}」を削除しますか？\nこのカテゴリのクリップは削除されません。", cat.name),
+                                confirm_label: "削除".into(),
+                                action: ConfirmAction::DeleteCategory(cat.id),
+                            });
+                            need_repaint = true;
+                        }
+                    }
+                }
+            }
             let _ = idx;
             px += pw + 10.0;
+        }
+    }
+
+    // ---- Selected tag filter bar (below the categories) ----
+    if !active_tag_chips.is_empty() {
+        let mut px = content_x;
+        let mut py = active_bar_top - offset;
+        for (tag, pw) in &active_tag_chips {
+            if px > content_x && px + *pw > content_x + content_w {
+                px = content_x;
+                py += 38.0;
+            }
+            let rect = Rect::new(px, py, *pw, 30.0);
+            let id = hash_id(id_str("home.active_tag"), tag.as_bytes());
+            let resp = ui.interact(rect, id);
+            if resp.hovered {
+                ui.mark_hand(true);
+                ui.round(rect, 15.0, Color::rgba(255, 255, 255, 26));
+            }
+            ui.stroke(rect, 15.0, if resp.hovered { Color::rgb(0xffffff) } else { Color::rgba(255, 255, 255, 61) }, 1.0);
+            ui.text(
+                rect,
+                tag,
+                &TextOpt::new(13.0, 500, Color::rgb(0xffffff)).align(HAlign::Center).valign(VAlign::Center),
+            );
+            if resp.clicked {
+                state.home.active_tags.retain(|t| t != tag);
+                need_repaint = true;
+            }
+            px += *pw + 8.0;
         }
     }
 
@@ -487,7 +552,7 @@ pub fn draw(ui: &mut Ui, state: &mut AppState) {
                         Rect::new(item.x + (card_w - 44.0) * 0.5, y + (item.image_h - 44.0) * 0.5, 44.0, 44.0),
                         theme.muted.with_alpha(200),
                     );
-                } else if clip.thumbnail_url.is_some() {
+                } else if clip.thumbnail_url.is_some() || clip.is_local() {
                     ui.round(img_rect, 12.0, Color::rgb(0x2a2d40));
                 } else if clip.is_local() {
                     ui.round(img_rect, 12.0, Color::rgb(0x202231));

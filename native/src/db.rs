@@ -672,6 +672,29 @@ pub fn set_project_link(conn: &Connection, table: &str, project_id: i64, item_id
             &format!("DELETE FROM {table} WHERE {other_col} = ? AND {id_col} = ?"),
             params![project_id, item_id],
         )?;
+        // Older rows also carry a primary project_id column; clear it too so
+        // unlinking from the project page actually removes the item.
+        match table {
+            "project_clips" => {
+                conn.execute(
+                    "UPDATE clips SET project_id = NULL WHERE id = ? AND project_id = ?",
+                    params![item_id, project_id],
+                )?;
+            }
+            "project_tasks" => {
+                conn.execute(
+                    "UPDATE tasks SET project_id = NULL WHERE id = ? AND project_id = ?",
+                    params![item_id, project_id],
+                )?;
+            }
+            "project_notes" => {
+                conn.execute(
+                    "UPDATE notes SET project_id = NULL WHERE id = ? AND project_id = ?",
+                    params![item_id, project_id],
+                )?;
+            }
+            _ => {}
+        }
     }
     Ok(())
 }
@@ -707,14 +730,19 @@ pub fn ensure_first_used(conn: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
-/// One-time upgrade policy: remote web access is always disabled by default in
-/// the Rust app, even if the legacy Python build had enabled it.
+/// External web access and project-scoped AI were removed from the UI and are
+/// always disabled in the native app (enforced on every startup).
 pub fn reset_legacy_remote_access_once(conn: &Connection) -> rusqlite::Result<()> {
+    if get_setting_str(conn, "remote_access_enabled", "false") != "false" {
+        set_setting(conn, "remote_access_enabled", "false")?;
+    }
+    if get_setting_str(conn, "project_assistant_enabled", "false") != "false" {
+        set_setting(conn, "project_assistant_enabled", "false")?;
+    }
     let marker: Option<String> = conn
         .query_row("SELECT value FROM settings WHERE key = 'legacy_remote_reset_v1'", [], |r| r.get(0))
         .optional()?;
     if marker.is_none() {
-        set_setting(conn, "remote_access_enabled", "false")?;
         set_setting(conn, "legacy_remote_reset_v1", "1")?;
     }
     Ok(())
@@ -1026,15 +1054,19 @@ mod tests {
     }
 
     #[test]
-    fn remote_access_reset_is_one_time_and_defaults_off() {
+    fn remote_access_and_project_assistant_are_always_disabled() {
         let conn = mem();
         set_setting(&conn, "remote_access_enabled", "true").unwrap();
+        set_setting(&conn, "project_assistant_enabled", "true").unwrap();
         reset_legacy_remote_access_once(&conn).unwrap();
         assert_eq!(get_setting_str(&conn, "remote_access_enabled", "true"), "false");
-        // A later explicit opt-in must survive the next startup check.
+        assert_eq!(get_setting_str(&conn, "project_assistant_enabled", "true"), "false");
+        // Re-enabling a removed setting must be undone on the next startup too.
         set_setting(&conn, "remote_access_enabled", "true").unwrap();
+        set_setting(&conn, "project_assistant_enabled", "true").unwrap();
         reset_legacy_remote_access_once(&conn).unwrap();
-        assert_eq!(get_setting_str(&conn, "remote_access_enabled", "false"), "true");
+        assert_eq!(get_setting_str(&conn, "remote_access_enabled", "true"), "false");
+        assert_eq!(get_setting_str(&conn, "project_assistant_enabled", "true"), "false");
     }
 
     #[test]

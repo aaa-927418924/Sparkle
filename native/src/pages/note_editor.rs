@@ -20,6 +20,107 @@ fn line_bounds(body: &str) -> Vec<(usize, usize)> {
     lines
 }
 
+fn measure_mono(ui: &mut Ui, text: &str, size: f32, weight: u32) -> f32 {
+    if text.is_empty() {
+        return 0.0;
+    }
+    let opt = TextOpt::new(size, weight, Color::rgb(0xffffff)).mono(true);
+    ui.measure_opt(text, &opt, 0.0).0
+}
+
+fn cursor_at_mouse(
+    ui: &mut Ui,
+    body: &str,
+    lines: &[(usize, usize)],
+    text_x: f32,
+    scroll_x: f32,
+    scroll_y: f32,
+    mx: f32,
+    my: f32,
+) -> usize {
+    let rel_y = my - TITLEBAR_H + scroll_y - PAD_TOP;
+    let line_i = ((rel_y / LINE_H).floor().max(0.0) as usize).min(lines.len().saturating_sub(1));
+    let (s, e) = lines[line_i];
+    let rel_x = mx - (text_x - scroll_x);
+    let mut best = s;
+    let mut best_d = f32::INFINITY;
+    for (off, _) in body[s..e].char_indices().chain(std::iter::once((e - s, ' '))) {
+        let w = measure_mono(ui, &body[s..s + off], FONT_SIZE, 400);
+        let d = (w - rel_x).abs();
+        if d < best_d {
+            best_d = d;
+            best = s + off;
+        }
+    }
+    best
+}
+
+fn prev_boundary(text: &str, cursor: usize) -> usize {
+    text[..cursor.min(text.len())].char_indices().last().map(|(i, _)| i).unwrap_or(0)
+}
+
+fn next_boundary(text: &str, cursor: usize) -> usize {
+    if cursor >= text.len() {
+        return text.len();
+    }
+    cursor + text[cursor..].chars().next().map(|c| c.len_utf8()).unwrap_or(0)
+}
+
+fn move_line_cursor(text: &str, cursor: usize, down: bool) -> usize {
+    let lb = line_bounds(text);
+    let (li, col) = cursor_line_col(&lb, cursor);
+    let target = if down {
+        if li + 1 >= lb.len() {
+            return cursor;
+        }
+        li + 1
+    } else {
+        if li == 0 {
+            return cursor;
+        }
+        li - 1
+    };
+    let (s, e) = lb[target];
+    let mut nc = s;
+    for (off, ch) in text[s..e].char_indices() {
+        if off >= col {
+            break;
+        }
+        nc = s + off + ch.len_utf8();
+    }
+    nc.min(e)
+}
+
+/// Delete the selected range if any. Returns true when text changed; always
+/// collapses the anchor to the resulting cursor when nothing was selected.
+fn delete_selection(text: &mut String, cursor: &mut usize, anchor: &mut usize) -> bool {
+    let (s, e) = if *cursor < *anchor { (*cursor, *anchor) } else { (*anchor, *cursor) };
+    *cursor = (*cursor).min(text.len());
+    *anchor = (*anchor).min(text.len());
+    let (s, e) = (s.min(text.len()), e.min(text.len()));
+    if s == e {
+        *anchor = *cursor;
+        return false;
+    }
+    if !text.is_char_boundary(s) || !text.is_char_boundary(e) {
+        *anchor = *cursor;
+        return false;
+    }
+    text.replace_range(s..e, "");
+    *cursor = s;
+    *anchor = s;
+    true
+}
+
+fn selected_text(text: &str, cursor: usize, anchor: usize) -> Option<String> {
+    let (s, e) = if cursor < anchor { (cursor, anchor) } else { (anchor, cursor) };
+    let (s, e) = (s.min(text.len()), e.min(text.len()));
+    if s >= e || !text.is_char_boundary(s) || !text.is_char_boundary(e) {
+        return None;
+    }
+    Some(text[s..e].to_string())
+}
+
 fn cursor_line_col(lines: &[(usize, usize)], cursor: usize) -> (usize, usize) {
     for (i, &(s, e)) in lines.iter().enumerate() {
         if cursor <= e {
@@ -171,6 +272,8 @@ pub fn draw(ui: &mut Ui, state: &mut AppState, _id: Option<i64>) {
         ed.note_id = nav_id;
         ed.title = title;
         ed.cursor = body.len();
+        ed.sel_anchor = body.len();
+        ed.dragging = false;
         ed.body = body;
         ed.clip_ids = clip_ids;
         ed.is_done = is_done;
@@ -191,7 +294,7 @@ pub fn draw(ui: &mut Ui, state: &mut AppState, _id: Option<i64>) {
     let body = state.note_editor.body.clone();
     let lines = line_bounds(&body);
     let digit_count = lines.len().to_string().len().max(2);
-    let ch_w = ui.measure("0", FONT_SIZE, 400, None, false).0.max(6.0);
+    let ch_w = measure_mono(ui, "0", FONT_SIZE, 400).max(6.0);
     let gutter_w = digit_count as f32 * ch_w + 40.0;
     let canvas_x = sidebar_w + gutter_w;
     let canvas_w = (ui_w - canvas_x).max(80.0);
@@ -201,7 +304,7 @@ pub fn draw(ui: &mut Ui, state: &mut AppState, _id: Option<i64>) {
     // Widest line for horizontal scroll.
     let mut max_line_w = 0.0f32;
     for &(s, e) in &lines {
-        let (w, _) = ui.measure(&body[s..e], FONT_SIZE, 400, None, false);
+        let w = measure_mono(ui, &body[s..e], FONT_SIZE, 400);
         if w > max_line_w {
             max_line_w = w;
         }
@@ -228,24 +331,35 @@ pub fn draw(ui: &mut Ui, state: &mut AppState, _id: Option<i64>) {
     if ui.hovering(click_rect) && ui.input.left_pressed {
         want_focus = true;
         ui.state.focused = Some(editor_id);
-        // Place caret at click.
-        let (mx, my) = (ui.input.mouse_x, ui.input.mouse_y);
-        let rel_y = my - TITLEBAR_H + state.note_editor.scroll - PAD_TOP;
-        let line_i = (rel_y / LINE_H).floor().max(0.0) as usize;
-        let line_i = line_i.min(lines.len().saturating_sub(1));
-        let (s, e) = lines[line_i];
-        let rel_x = mx - (text_x - state.note_editor.scroll_x);
-        let mut best = s;
-        let mut best_d = f32::INFINITY;
-        for (off, _) in body[s..e].char_indices().chain(std::iter::once((e - s, ' '))) {
-            let w = ui.measure(&body[s..s + off], FONT_SIZE, 400, None, false).0;
-            let d = (w - rel_x).abs();
-            if d < best_d {
-                best_d = d;
-                best = s + off;
-            }
+        let pos = cursor_at_mouse(
+            ui,
+            &body,
+            &lines,
+            text_x,
+            state.note_editor.scroll_x,
+            state.note_editor.scroll,
+            ui.input.mouse_x,
+            ui.input.mouse_y,
+        );
+        state.note_editor.cursor = pos;
+        if !ui.input.shift() {
+            state.note_editor.sel_anchor = pos;
         }
-        state.note_editor.cursor = best;
+        state.note_editor.dragging = true;
+    } else if state.note_editor.dragging && ui.input.left_down {
+        let pos = cursor_at_mouse(
+            ui,
+            &body,
+            &lines,
+            text_x,
+            state.note_editor.scroll_x,
+            state.note_editor.scroll,
+            ui.input.mouse_x,
+            ui.input.mouse_y,
+        );
+        state.note_editor.cursor = pos;
+    } else if !ui.input.left_down {
+        state.note_editor.dragging = false;
     }
 
     let focused = ui.state.focused == Some(editor_id);
@@ -254,9 +368,14 @@ pub fn draw(ui: &mut Ui, state: &mut AppState, _id: Option<i64>) {
     if focused {
         let keys = ui.input.key_pressed.clone();
         let ctrl = ui.input.ctrl();
+        let shift = ui.input.shift();
         let mut cursor = state.note_editor.cursor.min(body.len());
         if !body.is_char_boundary(cursor) {
             cursor = 0;
+        }
+        let mut anchor = state.note_editor.sel_anchor.min(body.len());
+        if !body.is_char_boundary(anchor) {
+            anchor = cursor;
         }
         let mut text = body.clone();
         for vk in keys {
@@ -264,79 +383,84 @@ pub fn draw(ui: &mut Ui, state: &mut AppState, _id: Option<i64>) {
                 0x53 if ctrl => {
                     submit_save = true;
                 }
+                0x41 if ctrl => {
+                    cursor = text.len();
+                    anchor = 0;
+                }
+                0x43 if ctrl => {
+                    if let Some(sel) = selected_text(&text, cursor, anchor) {
+                        let _ = crate::win::clipboard_set_text(&sel);
+                    }
+                }
+                0x58 if ctrl => {
+                    if let Some(sel) = selected_text(&text, cursor, anchor) {
+                        let _ = crate::win::clipboard_set_text(&sel);
+                        if delete_selection(&mut text, &mut cursor, &mut anchor) {
+                            changed = true;
+                        }
+                    }
+                }
                 0x08 => {
-                    if cursor > 0 {
-                        let prev = text[..cursor].char_indices().last().map(|(i, _)| i).unwrap_or(0);
+                    if delete_selection(&mut text, &mut cursor, &mut anchor) {
+                        changed = true;
+                    } else if cursor > 0 {
+                        let prev = prev_boundary(&text, cursor);
                         text.replace_range(prev..cursor, "");
                         cursor = prev;
+                        anchor = cursor;
                         changed = true;
                     }
                 }
                 0x2E => {
-                    if cursor < text.len() {
-                        let n = text[cursor..].chars().next().map(|c| c.len_utf8()).unwrap_or(0);
-                        text.replace_range(cursor..cursor + n, "");
+                    if delete_selection(&mut text, &mut cursor, &mut anchor) {
+                        changed = true;
+                    } else if cursor < text.len() {
+                        let next = next_boundary(&text, cursor);
+                        text.replace_range(cursor..next, "");
+                        anchor = cursor;
                         changed = true;
                     }
                 }
-                0x25 => {
-                    if cursor > 0 {
-                        cursor = text[..cursor].char_indices().last().map(|(i, _)| i).unwrap_or(0);
-                    }
-                }
-                0x27 => {
-                    if cursor < text.len() {
-                        cursor += text[cursor..].chars().next().map(|c| c.len_utf8()).unwrap_or(0);
-                    }
-                }
-                0x24 => {
-                    let lb = line_bounds(&text);
-                    let (li, _) = cursor_line_col(&lb, cursor);
-                    cursor = lb[li].0;
-                }
-                0x23 => {
-                    let lb = line_bounds(&text);
-                    let (li, _) = cursor_line_col(&lb, cursor);
-                    cursor = lb[li].1;
-                }
-                0x26 => {
-                    let lb = line_bounds(&text);
-                    let (li, col) = cursor_line_col(&lb, cursor);
-                    if li > 0 {
-                        let (s, e) = lb[li - 1];
-                        let mut nc = s;
-                        for (off, _) in text[s..e].char_indices() {
-                            if off >= col {
-                                break;
+                0x25 | 0x27 | 0x26 | 0x28 | 0x24 | 0x23 => {
+                    match vk {
+                        0x25 => {
+                            if cursor > 0 {
+                                cursor = prev_boundary(&text, cursor);
                             }
-                            nc = s + off + text[s + off..].chars().next().map(|c| c.len_utf8()).unwrap_or(0);
                         }
-                        cursor = nc.min(e);
+                        0x27 => {
+                            cursor = next_boundary(&text, cursor);
+                        }
+                        0x24 => {
+                            let lb = line_bounds(&text);
+                            let (li, _) = cursor_line_col(&lb, cursor);
+                            cursor = lb[li].0;
+                        }
+                        0x23 => {
+                            let lb = line_bounds(&text);
+                            let (li, _) = cursor_line_col(&lb, cursor);
+                            cursor = lb[li].1;
+                        }
+                        0x26 => cursor = move_line_cursor(&text, cursor, false),
+                        0x28 => cursor = move_line_cursor(&text, cursor, true),
+                        _ => {}
                     }
-                }
-                0x28 => {
-                    let lb = line_bounds(&text);
-                    let (li, col) = cursor_line_col(&lb, cursor);
-                    if li + 1 < lb.len() {
-                        let (s, e) = lb[li + 1];
-                        let mut nc = s;
-                        for (off, _) in text[s..e].char_indices() {
-                            if off >= col {
-                                break;
-                            }
-                            nc = s + off + text[s + off..].chars().next().map(|c| c.len_utf8()).unwrap_or(0);
-                        }
-                        cursor = nc.min(e);
+                    if !shift {
+                        anchor = cursor;
                     }
                 }
                 0x0D => {
+                    delete_selection(&mut text, &mut cursor, &mut anchor);
                     text.insert(cursor, '\n');
                     cursor += 1;
+                    anchor = cursor;
                     changed = true;
                 }
                 0x09 => {
+                    delete_selection(&mut text, &mut cursor, &mut anchor);
                     text.insert_str(cursor, "    ");
                     cursor += 4;
+                    anchor = cursor;
                     changed = true;
                 }
                 0x1B => {
@@ -344,9 +468,11 @@ pub fn draw(ui: &mut Ui, state: &mut AppState, _id: Option<i64>) {
                 }
                 0x56 if ctrl => {
                     if let Some(paste) = crate::win::clipboard_get_text() {
-                        let cleaned = paste.replace("\r\n", "\n");
+                        delete_selection(&mut text, &mut cursor, &mut anchor);
+                        let cleaned = paste.replace("\r\n", "\n").replace('\r', "\n");
                         text.insert_str(cursor, &cleaned);
                         cursor += cleaned.len();
+                        anchor = cursor;
                         changed = true;
                     }
                 }
@@ -355,9 +481,10 @@ pub fn draw(ui: &mut Ui, state: &mut AppState, _id: Option<i64>) {
         }
         let chars = ui.input.chars.clone();
         for ch in chars {
-            if ch == '\r' || ch == '\u{7f}' {
+            if ch.is_control() || ch == '\r' || ch == '\u{7f}' {
                 continue;
             }
+            delete_selection(&mut text, &mut cursor, &mut anchor);
             if ch == '\t' {
                 text.insert_str(cursor, "    ");
                 cursor += 4;
@@ -365,16 +492,19 @@ pub fn draw(ui: &mut Ui, state: &mut AppState, _id: Option<i64>) {
                 text.insert(cursor, ch);
                 cursor += ch.len_utf8();
             }
+            anchor = cursor;
             changed = true;
         }
         if changed {
             state.note_editor.body = text;
             state.note_editor.cursor = cursor;
+            state.note_editor.sel_anchor = anchor;
             state.note_editor.dirty = true;
             state.note_editor.last_edit = std::time::Instant::now();
             state.note_editor.status.clear();
         } else {
             state.note_editor.cursor = cursor;
+            state.note_editor.sel_anchor = anchor;
         }
     }
     if submit_save {
@@ -390,6 +520,7 @@ pub fn draw(ui: &mut Ui, state: &mut AppState, _id: Option<i64>) {
     let scroll_y = state.note_editor.scroll;
     let scroll_x = state.note_editor.scroll_x;
     let cursor = state.note_editor.cursor.min(body.len());
+    let sel_anchor = state.note_editor.sel_anchor.min(body.len());
 
     // Gutter
     let gutter_rect = Rect::new(sidebar_w, TITLEBAR_H, gutter_w, editor_area.h);
@@ -410,6 +541,32 @@ pub fn draw(ui: &mut Ui, state: &mut AppState, _id: Option<i64>) {
     // Canvas
     let canvas_rect = Rect::new(canvas_x, TITLEBAR_H, canvas_w, editor_area.h);
     ui.push_clip(canvas_rect);
+    // Text selection highlight (rgba(86,156,214,0.34)).
+    if focused {
+        let (sel_start, sel_end) = if sel_anchor < cursor { (sel_anchor, cursor) } else { (cursor, sel_anchor) };
+        if sel_start < sel_end {
+            for i in first_line..last_line {
+                let (s, e) = lines[i];
+                if sel_end < s || sel_start > e {
+                    continue;
+                }
+                let a = sel_start.clamp(s, e);
+                let b = sel_end.clamp(s, e);
+                if a > b || !body.is_char_boundary(a) || !body.is_char_boundary(b) {
+                    continue;
+                }
+                let y = TITLEBAR_H + PAD_TOP + i as f32 * LINE_H - scroll_y;
+                let x1 = text_x - scroll_x + measure_mono(ui, &body[s..a], FONT_SIZE, 400);
+                let mut x2 = text_x - scroll_x + measure_mono(ui, &body[s..b], FONT_SIZE, 400);
+                if sel_end > e && b == e {
+                    x2 += ch_w;
+                }
+                if x2 > x1 {
+                    ui.fill(Rect::new(x1, y + 2.0, x2 - x1, LINE_H - 2.0), Color::rgba(86, 156, 214, 87));
+                }
+            }
+        }
+    }
     if state.note_editor.body.is_empty() {
         let placeholder = "Markdown を入力…";
         ui.text(
@@ -431,7 +588,7 @@ pub fn draw(ui: &mut Ui, state: &mut AppState, _id: Option<i64>) {
             if seg.text.is_empty() {
                 continue;
             }
-            let (w, _) = ui.measure(&seg.text, FONT_SIZE, seg.weight, None, false);
+            let w = measure_mono(ui, &seg.text, FONT_SIZE, seg.weight);
             if x + w >= canvas_x - 20.0 && x <= canvas_x + canvas_w + 20.0 {
                 let opt = TextOpt::new(FONT_SIZE, seg.weight, seg.color).mono(true);
                 ui.text(Rect::new(x, y, w + 4.0, LINE_H), &seg.text, &opt);
@@ -445,15 +602,15 @@ pub fn draw(ui: &mut Ui, state: &mut AppState, _id: Option<i64>) {
     // Caret + IME composition
     if focused {
         let lb = &lines;
-        let (li, col) = cursor_line_col(lb, cursor);
+        let (li, _col) = cursor_line_col(lb, cursor);
         let (s, _) = lb[li];
-        let prefix_w = ui.measure(&body[s..cursor], FONT_SIZE, 400, None, false).0;
+        let prefix_w = measure_mono(ui, &body[s..cursor], FONT_SIZE, 400);
         let cx = text_x - scroll_x + prefix_w;
         let cy = TITLEBAR_H + PAD_TOP + li as f32 * LINE_H - scroll_y;
         let comp = ui.input.ime_composition.clone();
         if let Some(comp) = &comp {
             if !comp.is_empty() {
-                let cw = ui.measure(comp, FONT_SIZE, 400, None, false).0;
+                let cw = measure_mono(ui, comp, FONT_SIZE, 400);
                 ui.text(
                     Rect::new(cx, cy, cw + 4.0, LINE_H),
                     comp,

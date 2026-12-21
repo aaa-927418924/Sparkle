@@ -230,6 +230,7 @@ pub fn load_font_system() -> FontSystem {
         "seguisb.ttf",
         "YuGothR.ttc",
         "YuGothB.ttc",
+        "YuGothM.ttc",
         "consola.ttf",
         "consolab.ttf",
         "seguisym.ttf",
@@ -247,7 +248,37 @@ pub fn load_font_system() -> FontSystem {
         db.load_system_fonts();
     }
     db.set_sans_serif_family("Segoe UI");
-    FontSystem::new_with_locale_and_db("ja".to_string(), db)
+    FontSystem::new_with_locale_and_db_and_fallback("ja".to_string(), db, SparkleFallback)
+}
+
+/// Match WebView2/Chromium on Japanese Windows: Segoe UI for Latin, and
+/// "Yu Gothic UI" for Japanese script fallback (not the wider "Yu Gothic").
+struct SparkleFallback;
+
+impl cosmic_text::Fallback for SparkleFallback {
+    fn common_fallback(&self) -> &'static [&'static str] {
+        &[
+            "Segoe UI",
+            "Yu Gothic UI",
+            "Segoe UI Symbol",
+            "Segoe UI Emoji",
+            "Segoe UI Historic",
+            "Cambria Math",
+            "Microsoft YaHei",
+            "Malgun Gothic",
+        ]
+    }
+    fn forbidden_fallback(&self) -> &'static [&'static str] {
+        &[]
+    }
+    fn script_fallback(&self, script: unicode_script::Script, _locale: &str) -> &'static [&'static str] {
+        use unicode_script::Script;
+        match script {
+            Script::Han | Script::Hiragana | Script::Katakana => &["Yu Gothic UI", "Yu Gothic", "Microsoft YaHei"],
+            Script::Hangul => &["Malgun Gothic", "Yu Gothic UI"],
+            _ => &["Yu Gothic UI", "Segoe UI Symbol", "Segoe UI Emoji"],
+        }
+    }
 }
 
 impl Renderer {
@@ -371,6 +402,8 @@ impl Renderer {
         }
         let t = Instant::now();
         if let Some(pm) = self.pixmap.as_mut() {
+            // Canvas is always cleared opaque; translucent theme surfaces/wallpaper
+            // are composited on top.
             pm.fill(tiny_skia::Color::from_rgba8(clear.r(), clear.g(), clear.b(), 255));
         }
         self.clip_stack.clear();

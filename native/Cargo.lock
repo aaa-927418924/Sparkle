@@ -984,6 +984,7 @@ dependencies = [
  "sha2",
  "tiny-skia",
  "tiny_http",
+ "unicode-script",
  "ureq",
  "windows",
 ]

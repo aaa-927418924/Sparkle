@@ -232,8 +232,8 @@ pub fn draw(ui: &mut Ui, state: &mut AppState) {
             ui.stroke(rect, 14.0, theme.border, 1.0);
             let thumb = Rect::new(rect.x + 10.0, rect.y + 10.0, pick_w - 20.0, (pick_w - 20.0) * 9.0 / 16.0);
             let mut drew = false;
-            if let Some(url) = clip.thumbnail_url.as_deref() {
-                if let Some(src) = thumbnail_source(url) {
+            if let Some(url) = clip.thumbnail_source_url() {
+                if let Some(src) = thumbnail_source(&url) {
                     let req = ImageRequest {
                         source: src,
                         target_w: (thumb.w * ui.scale).round().max(1.0) as u32,

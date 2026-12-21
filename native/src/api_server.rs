@@ -40,7 +40,8 @@ fn json_response(value: Value, status: u16) -> Response<std::io::Cursor<Vec<u8>>
     let _ = resp.add_header(Header::from_bytes(&b"Content-Type"[..], &b"application/json; charset=utf-8"[..]).unwrap());
     let _ = resp.add_header(Header::from_bytes(&b"Access-Control-Allow-Origin"[..], &b"*"[..]).unwrap());
     let _ = resp.add_header(Header::from_bytes(&b"Access-Control-Allow-Methods"[..], &b"GET, POST, PUT, PATCH, DELETE, OPTIONS"[..]).unwrap());
-    let _ = resp.add_header(Header::from_bytes(&b"Access-Control-Allow-Headers"[..], &b"Content-Type, Accept"[..]).unwrap());
+    let _ = resp.add_header(Header::from_bytes(&b"Access-Control-Allow-Headers"[..], &b"Content-Type, Accept, Authorization"[..]).unwrap());
+    let _ = resp.add_header(Header::from_bytes(&b"Access-Control-Allow-Private-Network"[..], &b"true"[..]).unwrap());
     resp
 }
 
@@ -114,6 +115,9 @@ fn serve_upload(path: &str) -> Response<std::io::Cursor<Vec<u8>>> {
             if let Ok(h) = Header::from_bytes(&b"Access-Control-Allow-Origin"[..], &b"*"[..]) {
                 let _ = resp.add_header(h);
             }
+            if let Ok(h) = Header::from_bytes(&b"Access-Control-Allow-Private-Network"[..], &b"true"[..]) {
+                let _ = resp.add_header(h);
+            }
             if let Ok(h) = Header::from_bytes(&b"Cache-Control"[..], &b"public, max-age=3600"[..]) {
                 let _ = resp.add_header(h);
             }
@@ -129,7 +133,15 @@ fn handle(mut request: Request, hwnd: isize, port: u16) {
     let path = url.split('?').next().unwrap_or("").to_string();
     let query = url.split_once('?').map(|(_, q)| q.to_string()).unwrap_or_default();
     if method == Method::Options {
-        let _ = request.respond(json_response(json!({}), 204));
+        // 204 must be sent with no body/Content-Length; a body here makes Chrome
+        // reject the CORS preflight so the extension can't reach the backend.
+        let mut resp = Response::empty(204);
+        let _ = resp.add_header(Header::from_bytes(&b"Access-Control-Allow-Origin"[..], &b"*"[..]).unwrap());
+        let _ = resp.add_header(Header::from_bytes(&b"Access-Control-Allow-Methods"[..], &b"GET, POST, PUT, PATCH, DELETE, OPTIONS"[..]).unwrap());
+        let _ = resp.add_header(Header::from_bytes(&b"Access-Control-Allow-Headers"[..], &b"Content-Type, Accept, Authorization"[..]).unwrap());
+        let _ = resp.add_header(Header::from_bytes(&b"Access-Control-Allow-Private-Network"[..], &b"true"[..]).unwrap());
+        let _ = resp.add_header(Header::from_bytes(&b"Access-Control-Max-Age"[..], &b"86400"[..]).unwrap());
+        let _ = request.respond(resp);
         return;
     }
     let mut body = Vec::new();

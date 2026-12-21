@@ -124,13 +124,49 @@ fn parse_color(v: &serde_json::Value) -> Option<Color> {
     }
 }
 
+/// Custom theme: Catppuccin base text/card colors with the translucent
+/// surfaces used by the legacy custom-wallpaper theme.
+pub fn custom_theme() -> Theme {
+    let mut t = Theme::dark();
+    t.bg = Color::rgba(36, 39, 58, 107);
+    t.sidebar_bg = Color::rgba(32, 34, 49, 158);
+    t.surface = Color::rgba(32, 34, 49, 189);
+    t.surface_raised = Color::rgba(32, 34, 49, 189);
+    t.surface_hover = Color::rgba(42, 45, 64, 204);
+    t.surface_active = Color::rgba(54, 58, 79, 214);
+    t.titlebar_bg = Color::rgba(32, 34, 49, 158);
+    t.home_bg = t.bg;
+    t.notes_panel = t.surface;
+    t.notes_card = t.surface_raised;
+    t.home_card = t.surface_raised;
+    t
+}
+
+/// Path of the pre-rendered (cropped/blurred) custom wallpaper, falling back
+/// to the original uploaded wallpaper when no render cache exists yet.
+pub fn custom_wallpaper_render_path(settings: &HashMap<String, String>) -> Option<std::path::PathBuf> {
+    let uploads = crate::paths::uploads_dir();
+    if let Some(name) = settings.get("custom_wallpaper_render").filter(|s| !s.is_empty()) {
+        let p = uploads.join(name);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    let name = settings.get("custom_wallpaper").filter(|s| !s.is_empty())?;
+    let p = uploads.join(name);
+    if p.is_file() { Some(p) } else { None }
+}
+
 /// Resolve the active theme from settings. `appearance_theme` holds either
 /// "catppuccin" (built-in dark) or the ID of an enabled Rust theme plugin whose
 /// package contains `theme.json`.
 pub fn resolve_theme(settings: &HashMap<String, String>, disabled: &HashSet<String>) -> Theme {
     let mut theme = Theme::dark();
     let active = settings.get("appearance_theme").map(|s| s.as_str()).unwrap_or("catppuccin");
-    if active.is_empty() || active == "catppuccin" || active == "custom" || disabled.contains(active) {
+    if active == "custom" {
+        return custom_theme();
+    }
+    if active.is_empty() || active == "catppuccin" || disabled.contains(active) {
         return theme;
     }
     let dir = paths::plugins_dir().join(active);
@@ -203,6 +239,26 @@ pub fn resolve_theme(settings: &HashMap<String, String>, disabled: &HashSet<Stri
         theme.danger = c;
     }
     theme
+}
+
+/// Remove an installed plugin directory (legacy folders can always be
+/// deleted; a loaded Rust DLL may be locked until the next restart).
+pub fn remove_plugin(id: &str) -> Result<(), String> {
+    if !valid_plugin_id(id) {
+        return Err("プラグインIDが不正です".into());
+    }
+    let dir = paths::plugins_dir().join(id);
+    if !dir.exists() {
+        return Ok(());
+    }
+    std::fs::remove_dir_all(&dir).map_err(|e| format!("削除できませんでした（DLLが使用中の可能性があります）: {e}"))
+}
+
+/// WordPress-style "open folder" helper for the plugins directory.
+pub fn plugins_dir_path() -> std::path::PathBuf {
+    let dir = paths::plugins_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    dir
 }
 
 /// Import a native Rust plugin ZIP into the user plugin directory using

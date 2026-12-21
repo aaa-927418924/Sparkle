@@ -224,8 +224,8 @@ pub fn draw(ui: &mut Ui, state: &mut AppState) {
                     let Some(crect) = cells.get(ci) else { break };
                     let mut drew = false;
                     if let Some(clip) = state.data.clips.iter().find(|c| c.id == cid) {
-                        if let Some(url) = clip.thumbnail_url.as_deref() {
-                            if let Some(src) = thumbnail_source(url) {
+                        if let Some(url) = clip.thumbnail_source_url() {
+                            if let Some(src) = thumbnail_source(&url) {
                                 let req = ImageRequest {
                                     source: src,
                                     target_w: (crect.w * ui.scale).round().max(1.0) as u32,
@@ -553,13 +553,13 @@ pub fn draw_detail(ui: &mut Ui, state: &mut AppState, id: i64) {
         let rows = (notes.len() + memo_cols - 1) / memo_cols;
         rows as f32 * (memo_card_h + 16.0)
     };
-    let total_h = 22.0 + header_h + sec_title_h + clips_h + 24.0 + sec_title_h + tasks_h + 24.0 + sec_title_h + memos_h + 72.0;
+    let total_h = TITLEBAR_H + 22.0 + header_h + sec_title_h + clips_h + 24.0 + sec_title_h + tasks_h + 24.0 + sec_title_h + memos_h + 72.0;
 
     let scroll_id = hash_id(id_str("project.detail.scroll"), &id.to_le_bytes());
     let offset = ui.scroll_begin(scroll_id, viewport, total_h);
 
     // ---- Header ----
-    let mut y = 22.0 - offset;
+    let mut y = TITLEBAR_H + 22.0 - offset;
     let back_rect = Rect::new(inset, y + 2.0, 72.0, 28.0);
     let back_id = id_str("detail.back");
     let br = ui.interact(back_rect, back_id);
@@ -683,8 +683,8 @@ pub fn draw_detail(ui: &mut Ui, state: &mut AppState, id: i64) {
             ui.stroke(card, 16.0, if r.hovered { theme.border_strong } else { theme.border }, 1.0);
             let img_rect = Rect::new(cx + 1.0, cy + 1.0, clip_card_w - 2.0, clip_img_h);
             let mut drew = false;
-            if let Some(url) = clip.thumbnail_url.as_deref() {
-                if let Some(src) = thumbnail_source(url) {
+            if let Some(url) = clip.thumbnail_source_url() {
+                if let Some(src) = thumbnail_source(&url) {
                     let req = ImageRequest {
                         source: src,
                         target_w: (img_rect.w * ui.scale).round().max(1.0) as u32,
@@ -846,7 +846,10 @@ pub fn draw_detail(ui: &mut Ui, state: &mut AppState, id: i64) {
             let body = note.body.clone().unwrap_or_default();
             if !body.trim().is_empty() {
                 let opt = TextOpt::new(13.0, 400, theme.muted).wrap(true).line_height(18.5).max_lines(4);
-                ui.text(Rect::new(cx + 14.0, cy + 40.0, memo_card_w - 28.0, memo_card_h - 52.0), &body, &opt);
+                let body_rect = Rect::new(cx + 14.0, cy + 40.0, memo_card_w - 28.0, memo_card_h - 52.0);
+                ui.push_clip(body_rect);
+                ui.text(body_rect, &body, &opt);
+                ui.pop_clip();
             }
             if r.hovered {
                 let un = Rect::new(cx + memo_card_w - 42.0, cy + 8.0, 32.0, 32.0);

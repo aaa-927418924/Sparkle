@@ -221,6 +221,28 @@ pub fn tray_menu(hwnd: HWND) -> u32 {
     }
 }
 
+/// Show a Win32 popup menu at the cursor. Returns the 0-based selected index.
+pub fn popup_menu(hwnd: HWND, items: &[&str]) -> Option<usize> {
+    unsafe {
+        let menu = CreatePopupMenu().ok()?;
+        for (i, label) in items.iter().enumerate() {
+            let w = wide(label);
+            let _ = AppendMenuW(menu, MF_STRING, i + 1, PCWSTR(w.as_ptr()));
+        }
+        let mut pt = windows::Win32::Foundation::POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let _ = SetForegroundWindow(hwnd);
+        let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, Some(0), hwnd, None).0 as u32;
+        let _ = DestroyMenu(menu);
+        let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+        if cmd >= 1 {
+            Some((cmd - 1) as usize)
+        } else {
+            None
+        }
+    }
+}
+
 pub fn pick_save_file(title: &str, default_name: &str, filter: &str) -> Option<String> {
     use windows::Win32::UI::Controls::Dialogs::{GetSaveFileNameW, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW};
     unsafe {

@@ -32,13 +32,14 @@ windows = { version = "0.62", features = [
 rusqlite = { version = "0.44", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }
 sha2 = "0.10"
 hex = "0.4"
 resvg = { version = "0.45", default-features = false }
 ureq = { version = "3", default-features = false, features = ["rustls"] }
 tiny_http = "0.12"
 libloading = "0.8"
+unicode-script = "0.5"
 tiny-skia = "0.11"
 cosmic-text = "0.19"
 fontdb = { version = "0.23", features = ["fs", "memmap"] }

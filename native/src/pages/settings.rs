@@ -1,5 +1,6 @@
 use crate::app::{AppState, ConfirmAction, Page, TITLEBAR_H};
 use crate::gfx::{Color, HAlign, Rect, TextOpt, VAlign};
+use crate::theme::Theme;
 use crate::ui::{hash_id, id_str, TextInputStyle, Ui};
 use crate::win;
 
@@ -16,6 +17,13 @@ struct SelOption<'a> {
     label: &'a str,
 }
 
+struct OverlaySelect {
+    key: String,
+    header: Rect,
+    options: Vec<(String, String)>,
+    current: String,
+}
+
 fn select_control(
     ui: &mut Ui,
     state: &mut AppState,
@@ -24,6 +32,7 @@ fn select_control(
     y: f32,
     width: f32,
     options: &[SelOption],
+    overlay: &mut Option<OverlaySelect>,
 ) -> bool {
     let theme = ui.theme.clone();
     let current = state.setting(key, options.first().map(|o| o.value).unwrap_or(""));
@@ -34,12 +43,26 @@ fn select_control(
         .unwrap_or_else(|| options.first().map(|o| o.label).unwrap_or(""));
     let rect = Rect::new(x, y, width, 38.0);
     let id = hash_id(id_str("settings.select"), key.as_bytes());
-    let r = ui.interact(rect, id);
-    if r.hovered {
-        ui.mark_hand(true);
+    let is_open = state.settings_open_select.as_deref() == Some(key);
+    let mut toggled = false;
+    let hovered;
+    if ui.input_blocked {
+        // Dropdown open elsewhere: content stays static; the open one is
+        // rendered later in the overlay pass.
+        hovered = is_open;
+    } else {
+        let r = ui.interact(rect, id);
+        hovered = r.hovered || is_open;
+        if r.hovered {
+            ui.mark_hand(true);
+        }
+        if r.clicked {
+            state.settings_open_select = if is_open { None } else { Some(key.to_string()) };
+            toggled = true;
+        }
     }
     ui.round(rect, 8.0, theme.surface);
-    ui.stroke(rect, 8.0, if r.hovered { theme.border_strong } else { theme.border }, 1.0);
+    ui.stroke(rect, 8.0, if hovered { theme.border_strong } else { theme.border }, 1.0);
     ui.text(
         Rect::new(rect.x + 10.0, rect.y, rect.w - 34.0, rect.h),
         current_label,
@@ -51,55 +74,83 @@ fn select_control(
         Rect::new(rect.right() - 22.0, rect.y + 16.0, 10.0, 6.0),
         theme.muted,
     );
-    let open = state.settings_open_select.as_deref() == Some(key);
-    if r.clicked {
-        state.settings_open_select = if open { None } else { Some(key.to_string()) };
-    }
-    let is_open = state.settings_open_select.as_deref() == Some(key);
-    let mut changed = false;
     if is_open {
-        let row_h = 34.0;
-        let list_h = row_h * options.len() as f32 + 8.0;
-        let list_rect = Rect::new(rect.x, rect.bottom() + 4.0, rect.w, list_h);
-        ui.shadow(list_rect, 10.0, 8.0, Color::rgba(0, 0, 0, 80));
-        ui.round(list_rect, 10.0, theme.surface_raised);
-        ui.stroke(list_rect, 10.0, theme.border_strong, 1.0);
-        for (i, opt) in options.iter().enumerate() {
-            let row = Rect::new(list_rect.x + 4.0, list_rect.y + 4.0 + i as f32 * row_h, list_rect.w - 8.0, row_h);
-            let rid = hash_id(id_str("settings.option"), format!("{key}:{}", opt.value).as_bytes());
-            let rr = ui.interact(row, rid);
-            if rr.hovered {
-                ui.mark_hand(true);
-                ui.round(row, 7.0, theme.accent_soft);
-            }
-            let selected = opt.value == current;
-            ui.text(
-                Rect::new(row.x + 8.0, row.y, row.w - 16.0, row.h),
-                opt.label,
-                &TextOpt::new(13.0, if selected { 600 } else { 400 }, if selected { theme.accent } else { theme.text }).valign(VAlign::Center),
-            );
-            if rr.clicked {
-                set_setting(state, key, opt.value);
-                state.settings_open_select = None;
-                changed = true;
-            }
+        *overlay = Some(OverlaySelect {
+            key: key.to_string(),
+            header: rect,
+            options: options.iter().map(|o| (o.value.to_string(), o.label.to_string())).collect(),
+            current: current.clone(),
+        });
+    }
+    toggled
+}
+
+fn draw_select_overlay(ui: &mut Ui, state: &mut AppState, overlay: OverlaySelect, theme: &Theme) -> bool {
+    let mut changed = false;
+    // Backdrop swallows clicks outside the open list.
+    let backdrop = ui.interact(Rect::new(0.0, 0.0, ui.width, ui.height), id_str("settings.select.backdrop"));
+    let hid = hash_id(id_str("settings.select"), overlay.key.as_bytes());
+    let hr = ui.interact(overlay.header, hid);
+    if hr.hovered {
+        ui.mark_hand(true);
+    }
+    let row_h = 34.0;
+    let list_h = row_h * overlay.options.len() as f32 + 8.0;
+    let mut ly = overlay.header.bottom() + 4.0;
+    if ly + list_h > ui.height - 10.0 {
+        ly = (overlay.header.y - 4.0 - list_h).max(8.0);
+    }
+    let list_rect = Rect::new(overlay.header.x, ly, overlay.header.w, list_h);
+    ui.shadow(list_rect, 10.0, 10.0, Color::rgba(0, 0, 0, 110));
+    ui.round(list_rect, 10.0, theme.surface_raised);
+    ui.stroke(list_rect, 10.0, theme.border_strong, 1.0);
+    let mut selected: Option<String> = None;
+    for (i, (value, label)) in overlay.options.iter().enumerate() {
+        let row = Rect::new(list_rect.x + 4.0, list_rect.y + 4.0 + i as f32 * row_h, list_rect.w - 8.0, row_h);
+        let rid = hash_id(id_str("settings.option"), format!("{}:{}", overlay.key, value).as_bytes());
+        let rr = ui.interact(row, rid);
+        if rr.hovered {
+            ui.mark_hand(true);
+            ui.round(row, 7.0, theme.accent_soft);
         }
+        let is_sel = *value == overlay.current;
+        ui.text(
+            Rect::new(row.x + 8.0, row.y, row.w - 16.0, row.h),
+            label,
+            &TextOpt::new(13.0, if is_sel { 600 } else { 400 }, if is_sel { theme.accent } else { theme.text }).valign(VAlign::Center),
+        );
+        if rr.clicked {
+            selected = Some(value.clone());
+        }
+    }
+    if hr.clicked {
+        state.settings_open_select = None;
+        changed = true;
+    } else if let Some(val) = selected {
+        set_setting(state, &overlay.key, &val);
+        state.settings_open_select = None;
+        if overlay.key == "appearance_theme" {
+            if val == "custom" && !state.setting("custom_wallpaper", "").is_empty() {
+                let _ = prepare_custom_wallpaper(state);
+            }
+            ui.theme = crate::plugins::resolve_theme(&state.data.settings, &state.disabled_plugins);
+        }
+        changed = true;
+    } else if backdrop.clicked
+        && !list_rect.contains(ui.input.mouse_x, ui.input.mouse_y)
+        && !overlay.header.contains(ui.input.mouse_x, ui.input.mouse_y)
+    {
+        state.settings_open_select = None;
+        changed = true;
     }
     changed
 }
 
-fn section_heading(ui: &mut Ui, x: f32, y: f32, w: f32, text: &str, theme: &crate::theme::Theme) {
+fn section_heading(ui: &mut Ui, x: f32, y: f32, w: f32, text: &str, theme: &Theme) {
     ui.text(Rect::new(x, y, w, 20.0), text, &TextOpt::new(14.0, 700, theme.muted));
 }
 
-fn label_with_desc(ui: &mut Ui, x: f32, y: f32, w: f32, label: &str, desc: &str, theme: &crate::theme::Theme) -> f32 {
-    ui.text(Rect::new(x, y, w, 20.0), label, &TextOpt::new(14.0, 400, theme.text));
-    let (_, dh) = ui.measure(desc, 12.0, 400, Some(w), true);
-    ui.text(Rect::new(x, y + 22.0, w, dh + 4.0), desc, &TextOpt::new(12.0, 400, theme.muted).wrap(true).line_height(17.0));
-    22.0 + dh + 12.0
-}
-
-fn ghost_button(ui: &mut Ui, id: crate::ui::Id, rect: Rect, label: &str, theme: &crate::theme::Theme, danger: bool) -> bool {
+fn ghost_button(ui: &mut Ui, id: crate::ui::Id, rect: Rect, label: &str, theme: &Theme, danger: bool) -> bool {
     let r = ui.interact(rect, id);
     if r.hovered {
         ui.mark_hand(true);
@@ -112,6 +163,130 @@ fn ghost_button(ui: &mut Ui, id: crate::ui::Id, rect: Rect, label: &str, theme: 
         &TextOpt::new(13.0, 600, if danger { theme.danger } else { theme.muted }).align(HAlign::Center).valign(VAlign::Center),
     );
     r.clicked
+}
+
+fn primary_button(ui: &mut Ui, id: crate::ui::Id, rect: Rect, label: &str, theme: &Theme) -> bool {
+    let r = ui.interact(rect, id);
+    if r.hovered {
+        ui.mark_hand(true);
+    }
+    let bg = if r.hovered { theme.accent.with_alpha(235) } else { theme.accent };
+    ui.round(rect, 8.0, bg);
+    ui.text(
+        rect,
+        label,
+        &TextOpt::new(13.0, 600, Color::rgb(0x18181b)).align(HAlign::Center).valign(VAlign::Center),
+    );
+    r.clicked
+}
+
+/// Render a cropped/blurred copy of the custom wallpaper into uploads and
+/// remember its filename in settings.
+fn prepare_custom_wallpaper(state: &mut AppState) -> Result<(), String> {
+    let Some(name) = state.data.settings.get("custom_wallpaper").cloned().filter(|s| !s.is_empty()) else {
+        return Ok(());
+    };
+    let uploads = crate::paths::uploads_dir();
+    let src = uploads.join(&name);
+    if !src.is_file() {
+        return Err("背景画像が見つかりません".into());
+    }
+    let blur: u32 = state
+        .setting("custom_wallpaper_blur", "8")
+        .parse::<u32>()
+        .unwrap_or(8)
+        .min(24);
+    let img = image::open(&src).map_err(|e| format!("画像を読み込めません: {e}"))?.to_rgba8();
+    let (sw, sh) = img.dimensions();
+    let (tw, th) = (1494u32, 781u32);
+    let src_aspect = sw as f32 / sh.max(1) as f32;
+    let dst_aspect = tw as f32 / th as f32;
+    let cropped = if src_aspect > dst_aspect {
+        let cw = ((sh as f32) * dst_aspect).round().max(1.0) as u32;
+        image::imageops::crop_imm(&img, (sw.saturating_sub(cw)) / 2, 0, cw.min(sw), sh).to_image()
+    } else {
+        let ch = ((sw as f32) / dst_aspect).round().max(1.0) as u32;
+        image::imageops::crop_imm(&img, 0, (sh.saturating_sub(ch)) / 2, sw, ch.min(sh)).to_image()
+    };
+    let rendered = if blur == 0 {
+        image::imageops::resize(&cropped, tw, th, image::imageops::FilterType::Triangle)
+    } else {
+        let f = 1 + blur;
+        let small = image::imageops::resize(&cropped, (tw / f).max(4), (th / f).max(4), image::imageops::FilterType::Triangle);
+        let mid = image::imageops::resize(&small, (tw / 2).max(8), (th / 2).max(8), image::imageops::FilterType::Triangle);
+        image::imageops::resize(&mid, tw, th, image::imageops::FilterType::Triangle)
+    };
+    let bytes = crate::paths::sha256_hex(&std::fs::read(&src).unwrap_or_default());
+    let out_name = format!("custom-wallpaper-render-{}-{}.png", blur, &bytes[..10]);
+    let out_path = uploads.join(&out_name);
+    let _ = std::fs::create_dir_all(&uploads);
+    rendered.save(&out_path).map_err(|e| format!("背景画像を保存できません: {e}"))?;
+    let _ = crate::db::set_setting(&state.conn, "custom_wallpaper_render", &out_name);
+    state.data.settings.insert("custom_wallpaper_render".into(), out_name);
+    Ok(())
+}
+
+/// Range slider bound to a settings key; persists on release.
+fn slider_control(
+    ui: &mut Ui,
+    state: &mut AppState,
+    key: &str,
+    x: f32,
+    y: f32,
+    w: f32,
+    min: f32,
+    max: f32,
+    default_val: f32,
+    suffix: &str,
+    theme: &Theme,
+) -> (bool, bool) {
+    let id = hash_id(id_str("settings.slider"), key.as_bytes());
+    let track = Rect::new(x, y, w, 24.0);
+    let was_pressed = ui.state.pressed == Some(id);
+    let current = state
+        .setting(key, &format!("{}", default_val))
+        .parse::<f32>()
+        .unwrap_or(default_val)
+        .clamp(min, max);
+    let mut val = current;
+    let r = ui.interact(track, id);
+    if r.hovered {
+        ui.mark_hand(true);
+    }
+    let active = ui.state.pressed == Some(id) && ui.input.left_down;
+    let mut changed = false;
+    if active {
+        let t = ((ui.input.mouse_x - (x + 8.0)) / (w - 16.0).max(1.0)).clamp(0.0, 1.0);
+        let nv = (min + (max - min) * t).round();
+        if (nv - current).abs() >= 0.5 {
+            changed = true;
+            state.data.settings.insert(key.to_string(), format!("{}", nv as i32));
+        }
+        val = state
+            .setting(key, &format!("{}", default_val))
+            .parse::<f32>()
+            .unwrap_or(default_val)
+            .clamp(min, max);
+    }
+    let persisted = (was_pressed && ui.input.left_released) || (r.clicked && !active);
+    if persisted {
+        let final_val = state.setting(key, &format!("{}", default_val));
+        let _ = crate::db::set_setting(&state.conn, key, &final_val);
+    } else if r.clicked && changed {
+        // no-op: value already in data.settings; persisted on release above
+    }
+    let cy = y + 12.0;
+    ui.round(Rect::new(x + 8.0, cy - 2.0, w - 16.0, 4.0), 2.0, theme.surface_active);
+    let frac = ((val - min) / (max - min)).clamp(0.0, 1.0);
+    ui.round(Rect::new(x + 8.0, cy - 2.0, (w - 16.0) * frac, 4.0), 2.0, theme.accent);
+    ui.circle(x + 8.0 + (w - 16.0) * frac, cy, 7.0, theme.text);
+    let label = format!("{}{}", val.round() as i32, suffix);
+    ui.text(
+        Rect::new(x + w + 12.0, y, 80.0, 24.0),
+        &label,
+        &TextOpt::new(12.0, 600, theme.text).valign(VAlign::Center),
+    );
+    (changed, persisted)
 }
 
 pub fn draw(ui: &mut Ui, state: &mut AppState) {
@@ -128,18 +303,28 @@ pub fn draw(ui: &mut Ui, state: &mut AppState) {
     let categories = [
         ("general", "一般", "settings"),
         ("theme", "テーマ", "sparkle"),
-        ("connections", "接続", "share"),
         ("ai", "AI", "sparkle"),
         ("advanced", "高度な機能", "settings"),
         ("plugins", "プラグイン", "projects"),
     ];
 
+    let dropdown_open = state.settings_open_select.is_some();
+    if dropdown_open {
+        if ui.input.wheel.abs() > 0.0001 {
+            state.settings_open_select = None;
+            ui.input.wheel = 0.0;
+        } else {
+            ui.input_blocked = true;
+        }
+    }
+
     // Category nav (sticky right).
     let nav_x = inset + content_w - nav_w;
-    let nav_h = 6.0 * 46.0 + 16.0;
+    let nav_h = categories.len() as f32 * 46.0 + 16.0;
     let nav_rect = Rect::new(nav_x, top, nav_w, nav_h);
     ui.round(nav_rect, 16.0, theme.surface_raised);
     ui.stroke(nav_rect, 16.0, theme.border, 1.0);
+    let mut cat_clicked: Option<String> = None;
     for (i, (key, label, icon)) in categories.iter().enumerate() {
         let rect = Rect::new(nav_x + 8.0, top + 8.0 + i as f32 * 46.0, nav_w - 16.0, 42.0);
         let id = hash_id(id_str("settings.cat"), key.as_bytes());
@@ -165,25 +350,21 @@ pub fn draw(ui: &mut Ui, state: &mut AppState) {
             &TextOpt::new(13.0, 600, if active { theme.text } else { theme.muted }).valign(VAlign::Center),
         );
         if r.clicked {
-            state.settings_category = key.to_string();
-            state.settings_open_select = None;
-            state.settings_status.clear();
+            cat_clicked = Some(key.to_string());
         }
     }
 
     let cat = state.settings_category.clone();
-    let plugin_count = if cat == "plugins" { crate::plugins::scan_plugins().len() as f32 } else { 0.0 };
-    let card_h = match cat.as_str() {
-        "general" => 740.0,
-        "theme" => 340.0,
-        "connections" => 360.0,
-        "ai" => 470.0,
-        "advanced" => 760.0,
-        "plugins" => (180.0 + plugin_count * 62.0).max(360.0),
-        _ => 420.0,
+    let initial_h = match cat.as_str() {
+        "general" => 480.0,
+        "theme" => 300.0,
+        "ai" => 280.0,
+        "advanced" => 440.0,
+        _ => 360.0,
     };
+    let card_h = state.settings_heights.get(&cat).copied().unwrap_or(initial_h);
     let scroll_id = id_str("settings.scroll");
-    let offset = ui.scroll_begin(scroll_id, viewport, (top + card_h + 80.0).max(ui_h));
+    let offset = ui.scroll_begin(scroll_id, viewport, (top + card_h + 24.0).max(ui_h));
     let card_x = inset;
     let card_y = top - offset;
     let card = Rect::new(card_x, card_y, card_w, card_h);
@@ -195,20 +376,20 @@ pub fn draw(ui: &mut Ui, state: &mut AppState) {
     let iw = card_w - pad * 2.0;
     let mut y = card_y + 24.0;
     let mut need_repaint = false;
+    let mut overlay: Option<OverlaySelect> = None;
 
     match cat.as_str() {
         "general" => {
             section_heading(ui, ix, y, iw, "ホームの設定", &theme);
             y += 26.0;
             let desc_w = iw - 250.0;
-            let label_x = ix;
-            ui.text(Rect::new(label_x, y, desc_w, 20.0), "ファイル保存方法", &TextOpt::new(14.0, 400, theme.text));
+            ui.text(Rect::new(ix, y, desc_w, 20.0), "ファイル保存方法", &TextOpt::new(14.0, 400, theme.text));
             let file_desc = if state.setting("file_save_method", "reference") == "copy" {
                 "リンク切れの心配はありませんが、その分データ容量が増えます。"
             } else {
                 "アップロードしたファイルの場所をそのまま参照します。"
             };
-            ui.text(Rect::new(label_x, y + 22.0, desc_w, 36.0), file_desc, &TextOpt::new(12.0, 400, theme.muted).wrap(true));
+            ui.text(Rect::new(ix, y + 22.0, desc_w, 36.0), file_desc, &TextOpt::new(12.0, 400, theme.muted).wrap(true));
             if select_control(
                 ui,
                 state,
@@ -220,6 +401,7 @@ pub fn draw(ui: &mut Ui, state: &mut AppState) {
                     SelOption { value: "reference", label: "参照のみ（reference）" },
                     SelOption { value: "copy", label: "アプリ内へコピー（copy）" },
                 ],
+                &mut overlay,
             ) {
                 need_repaint = true;
             }
@@ -241,6 +423,7 @@ pub fn draw(ui: &mut Ui, state: &mut AppState) {
                     SelOption { value: "1m", label: "1か月後に削除" },
                     SelOption { value: "never", label: "自動削除しない" },
                 ],
+                &mut overlay,
             ) {
                 need_repaint = true;
             }
@@ -303,7 +486,7 @@ pub fn draw(ui: &mut Ui, state: &mut AppState) {
             if !state.settings_status.is_empty() {
                 ui.text(Rect::new(ix + 152.0, y, iw - 152.0, 36.0), &state.settings_status, &TextOpt::new(12.0, 400, theme.muted).valign(VAlign::Center));
             }
-            y += 58.0;
+            y += 52.0;
             ui.stroke(Rect::new(ix, y, iw, 1.0), 0.0, theme.border, 1.0);
             y += 18.0;
             if ghost_button(ui, id_str("settings.reset"), Rect::new(ix, y, 230.0, 38.0), "設定をすべてデフォルトに戻す", &theme, false) {
@@ -317,22 +500,21 @@ pub fn draw(ui: &mut Ui, state: &mut AppState) {
                 ] {
                     let _ = crate::db::set_setting(&state.conn, k, v);
                 }
-                // External web access default off; legacy opt-in reset as well.
-                let _ = crate::db::set_setting(&state.conn, "remote_access_enabled", "false");
                 state.reload_data();
                 ui.theme = crate::plugins::resolve_theme(&state.data.settings, &state.disabled_plugins);
                 state.toast("設定をデフォルトに戻しました");
                 need_repaint = true;
             }
+            y += 38.0;
         }
         "theme" => {
             section_heading(ui, ix, y, iw, "テーマ", &theme);
             y += 26.0;
             ui.text(Rect::new(ix, y + 9.0, iw - 280.0, 20.0), "適用するテーマ", &TextOpt::new(14.0, 400, theme.text));
-            let mut opts_owned: Vec<(String, String)> = vec![(
-                "catppuccin".into(),
-                "Catppuccin - Macchiato（標準ダーク）".into(),
-            )];
+            let mut opts_owned: Vec<(String, String)> = vec![
+                ("catppuccin".into(), "Catppuccin - Macchiato（標準ダーク）".into()),
+                ("custom".into(), "カスタムテーマ".into()),
+            ];
             for p in crate::plugins::scan_plugins() {
                 if !p.legacy && p.kind == "theme" && !state.disabled_plugins.contains(&p.id) {
                     opts_owned.push((p.id.clone(), format!("{}（Rustテーマ）", p.name)));
@@ -342,69 +524,91 @@ pub fn draw(ui: &mut Ui, state: &mut AppState) {
                 .iter()
                 .map(|(v, l)| SelOption { value: v.as_str(), label: l.as_str() })
                 .collect();
-            if select_control(ui, state, "appearance_theme", ix + iw - 260.0, y, 260.0, &opts) {
-                ui.theme = crate::plugins::resolve_theme(&state.data.settings, &state.disabled_plugins);
+            if select_control(ui, state, "appearance_theme", ix + iw - 260.0, y, 260.0, &opts, &mut overlay) {
                 need_repaint = true;
             }
-            y += 52.0;
-            let msg = "テーマは Rust プラグインとして追加できます。plugins/<id>/manifest.json（\"engine\": \"rust\", \"type\": \"theme\"）と theme.json を置き、設定→プラグインからZIPインポートするとこの一覧に表示されます。";
-            let (_, dh) = ui.measure(msg, 12.0, 400, Some(iw), true);
-            ui.text(Rect::new(ix, y, iw, dh + 4.0), msg, &TextOpt::new(12.0, 400, theme.muted).wrap(true).line_height(18.0));
-            y += dh + 14.0;
-            ui.text(
-                Rect::new(ix, y, iw, 20.0),
-                &format!("現在のテーマ: {}", state.setting("appearance_theme", "catppuccin")),
-                &TextOpt::new(12.0, 400, theme.muted),
-            );
-        }
-        "connections" => {
-            section_heading(ui, ix, y, iw, "外部Webアクセス", &theme);
-            y += 26.0;
-            if state.setting_bool("remote_access_enabled", false) {
-                ui.text(
-                    Rect::new(ix, y, iw, 22.0),
-                    "外部Webアクセス: 有効（レガシー設定から明示的に有効化されています）",
-                    &TextOpt::new(14.0, 600, theme.accent),
-                );
-                y += 26.0;
-                let (_, dh) = ui.measure(
-                    "この端末のローカルAPIは有効です。Tailscale Funnel / Serve によるインターネット公開は現在のRust版では未実装のため、ローカルネットワーク内からのみ利用できます。「高度な機能」のレガシー設定からいつでも無効に戻せます。",
-                    12.0,
-                    400,
-                    Some(iw),
-                    true,
-                );
-                ui.text(
-                    Rect::new(ix, y, iw, dh + 4.0),
-                    "この端末のローカルAPIは有効です。Tailscale Funnel / Serve によるインターネット公開は現在のRust版では未実装のため、ローカルネットワーク内からのみ利用できます。「高度な機能」のレガシー設定からいつでも無効に戻せます。",
-                    &TextOpt::new(12.0, 400, theme.muted).wrap(true).line_height(18.0),
-                );
-                y += dh + 20.0;
-                if ghost_button(ui, id_str("settings.remote.disable"), Rect::new(ix, y, 190.0, 38.0), "外部Webアクセスを無効にする", &theme, true) {
-                    set_setting(state, "remote_access_enabled", "false");
-                    state.toast("外部Webアクセスを無効にしました");
+            y += 54.0;
+
+            if state.setting("appearance_theme", "catppuccin") == "custom" {
+                let uploads = crate::paths::uploads_dir();
+                let wallpaper = state.setting("custom_wallpaper", "");
+                let has_wallpaper = !wallpaper.is_empty() && uploads.join(&wallpaper).is_file();
+                ui.text(Rect::new(ix, y, 180.0, 22.0), "背景画像", &TextOpt::new(14.0, 400, theme.text));
+                if ghost_button(ui, id_str("settings.theme.wallpaper"), Rect::new(ix + 180.0, y - 8.0, 170.0, 36.0), "背景画像を選択", &theme, false) {
+                    if let Some(path) = win::pick_file(
+                        "背景画像を選択",
+                        "画像ファイル (*.png;*.jpg;*.jpeg;*.webp;*.gif;*.bmp)\0*.png;*.jpg;*.jpeg;*.webp;*.gif;*.bmp\0\0",
+                    ) {
+                        let p = std::path::Path::new(&path);
+                        let ext = p.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).unwrap_or_default();
+                        let ok_ext = matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp");
+                        let ok_size = std::fs::metadata(p).map(|m| m.len() <= 25 * 1024 * 1024).unwrap_or(false);
+                        if ok_ext && ok_size && image::open(p).is_ok() {
+                            let _ = std::fs::create_dir_all(&uploads);
+                            let name = format!("custom-wallpaper.{}", ext);
+                            match std::fs::copy(p, uploads.join(&name)) {
+                                Ok(_) => {
+                                    let _ = crate::db::set_setting(&state.conn, "custom_wallpaper", &name);
+                                    let _ = crate::db::set_setting(&state.conn, "appearance_theme", "custom");
+                                    let _ = crate::db::set_setting(&state.conn, "custom_wallpaper_render", "");
+                                    state.reload_data();
+                                    match prepare_custom_wallpaper(state) {
+                                        Ok(()) => state.toast("背景画像を保存しました"),
+                                        Err(e) => state.toast(&format!("背景画像を保存できませんでした: {e}")),
+                                    }
+                                }
+                                Err(e) => state.toast(&format!("背景画像を保存できませんでした: {e}")),
+                            }
+                            ui.theme = crate::plugins::resolve_theme(&state.data.settings, &state.disabled_plugins);
+                        } else {
+                            state.toast("PNG、JPG、WebP、GIF、BMP画像（25 MB以下）を選択してください。");
+                        }
+                    }
                     need_repaint = true;
                 }
-            } else {
-                ui.text(Rect::new(ix, y, iw, 22.0), "外部Webアクセス: 無効（既定）", &TextOpt::new(14.0, 600, theme.text));
-                y += 28.0;
-                let msg = "外部Webアクセスは既定で無効です。旧バージョンで有効にしていた場合も、このバージョンでは無効から開始します。有効にするには「高度な機能」のレガシー設定を開いてください。";
-                let (_, dh) = ui.measure(msg, 12.0, 400, Some(iw), true);
-                ui.text(Rect::new(ix, y, iw, dh + 4.0), msg, &TextOpt::new(12.0, 400, theme.muted).wrap(true).line_height(18.0));
-                y += dh + 18.0;
-                if ghost_button(ui, id_str("settings.remote.goto"), Rect::new(ix, y, 210.0, 38.0), "レガシー設定を開く", &theme, false) {
-                    state.settings_category = "advanced".into();
+                if has_wallpaper
+                    && ghost_button(ui, id_str("settings.theme.wallpaper_remove"), Rect::new(ix + 360.0, y - 8.0, 150.0, 36.0), "背景画像を削除", &theme, true)
+                {
+                    let _ = crate::db::set_setting(&state.conn, "custom_wallpaper", "");
+                    let _ = crate::db::set_setting(&state.conn, "custom_wallpaper_render", "");
+                    let _ = crate::db::set_setting(&state.conn, "appearance_theme", "catppuccin");
+                    state.reload_data();
+                    ui.theme = crate::plugins::resolve_theme(&state.data.settings, &state.disabled_plugins);
+                    state.toast("背景画像を削除しました");
                     need_repaint = true;
                 }
+                y += 40.0;
+
+                ui.text(Rect::new(ix, y + 2.0, 200.0, 22.0), "背景画像のぼかし", &TextOpt::new(14.0, 400, theme.text));
+                let (c1, persist1) = slider_control(ui, state, "custom_wallpaper_blur", ix + 200.0, y, 240.0, 0.0, 24.0, 8.0, " px", &theme);
+                if c1 || persist1 {
+                    if persist1 {
+                        let _ = crate::db::set_setting(&state.conn, "custom_wallpaper_blur", &state.setting("custom_wallpaper_blur", "8"));
+                        if let Err(e) = prepare_custom_wallpaper(state) {
+                            state.toast(&format!("背景画像を更新できませんでした: {e}"));
+                        }
+                    }
+                    need_repaint = true;
+                }
+                y += 38.0;
+                ui.text(Rect::new(ix, y + 2.0, 200.0, 22.0), "背景画像の透明度", &TextOpt::new(14.0, 400, theme.text));
+                let (c2, persist2) = slider_control(ui, state, "custom_wallpaper_transparency", ix + 200.0, y, 240.0, 0.0, 100.0, 15.0, "%", &theme);
+                if c2 || persist2 {
+                    need_repaint = true;
+                }
+                y += 34.0;
+                let status = if has_wallpaper {
+                    "背景画像を表示中です。0%は不透明、100%で見えなくなります。"
+                } else {
+                    "画像を選ぶとカスタム背景が表示されます。"
+                };
+                let desc = "背景画像と設定はこの端末のSparkleに保存されます（画像は25 MBまで）。";
+                ui.text(Rect::new(ix, y, iw, 20.0), status, &TextOpt::new(12.0, 400, theme.muted));
+                y += 20.0;
+                let (_, dh) = ui.measure(desc, 12.0, 400, Some(iw), true);
+                ui.text(Rect::new(ix, y, iw, dh + 4.0), desc, &TextOpt::new(12.0, 400, theme.muted).wrap(true).line_height(18.0));
+                y += dh + 4.0;
             }
-            y += 60.0;
-            section_heading(ui, ix, y, iw, "デスクトップクライアント接続", &theme);
-            y += 26.0;
-            ui.text(
-                Rect::new(ix, y, iw, 20.0),
-                "クライアント接続は無効です（未設定）。",
-                &TextOpt::new(13.0, 400, theme.muted),
-            );
         }
         "ai" => {
             section_heading(ui, ix, y, iw, "AI向けエクスポート", &theme);
@@ -423,7 +627,7 @@ pub fn draw(ui: &mut Ui, state: &mut AppState) {
             y += 32.0;
             let path = crate::paths::ai_export_dir().to_string_lossy().to_string();
             ui.text(Rect::new(ix, y, iw, 36.0), &format!("出力先: {path}"), &TextOpt::new(12.0, 400, theme.muted).wrap(true));
-            y += 44.0;
+            y += 40.0;
             if ghost_button(ui, id_str("settings.ai.export_now"), Rect::new(ix, y, 170.0, 38.0), "今すぐエクスポート", &theme, false) {
                 match crate::export::export_all(&state.conn) {
                     Ok(_) => state.toast("AIエクスポートを実行しました"),
@@ -435,73 +639,15 @@ pub fn draw(ui: &mut Ui, state: &mut AppState) {
                 let _ = std::fs::create_dir_all(crate::paths::ai_export_dir());
                 let _ = win::shell_open(&path);
             }
-            y += 64.0;
-            section_heading(ui, ix, y, iw, "プロジェクト専属AI", &theme);
-            y += 26.0;
-            let chk = Rect::new(ix, y + 2.0, 18.0, 18.0);
-            let enabled = state.setting_bool("project_assistant_enabled", false);
-            if super::checkbox(ui, id_str("settings.project_ai"), chk, enabled, &theme) {
-                set_setting(state, "project_assistant_enabled", if enabled { "false" } else { "true" });
-                need_repaint = true;
-            }
-            ui.text(
-                Rect::new(ix + 28.0, y, iw - 28.0, 22.0),
-                "プロジェクト専属AIを有効にする",
-                &TextOpt::new(14.0, 400, theme.text).valign(VAlign::Center),
-            );
-            y += 32.0;
-            ui.text(
-                Rect::new(ix, y, iw, 40.0),
-                "AIプロバイダーの設定は既存データを保持しています。AIチャット・要約のネイティブ実行は今後のアップデートで対応予定です。",
-                &TextOpt::new(12.0, 400, theme.muted).wrap(true),
-            );
+            y += 38.0;
         }
         "advanced" => {
             section_heading(ui, ix, y, iw, "データ移行・セットアップ", &theme);
             y += 26.0;
-            ui.text(
-                Rect::new(ix, y, iw, 40.0),
-                "既存のSQLiteデータベースとアップロードファイルはそのまま引き継がれます。データの削除や変換は行いません。",
-                &TextOpt::new(13.0, 400, theme.muted).wrap(true),
-            );
-            y += 52.0;
-            ui.stroke(Rect::new(ix, y, iw, 1.0), 0.0, theme.border, 1.0);
-            y += 20.0;
-            section_heading(ui, ix, y, iw, "レガシー設定", &theme);
-            y += 28.0;
-            let chk = Rect::new(ix, y + 2.0, 18.0, 18.0);
-            let enabled = state.setting_bool("remote_access_enabled", false);
-            if super::checkbox(ui, id_str("settings.legacy_remote"), chk, enabled, &theme) {
-                set_setting(state, "remote_access_enabled", if enabled { "false" } else { "true" });
-                if enabled {
-                    state.toast("外部Webアクセスを無効にしました");
-                } else {
-                    state.toast("外部Webアクセスを有効にしました（ローカルAPIのみ）");
-                }
-                need_repaint = true;
-            }
-            ui.text(
-                Rect::new(ix + 28.0, y, iw - 28.0, 22.0),
-                "外部Webアクセスを有効にする（旧バージョン互換・既定は無効）",
-                &TextOpt::new(14.0, 600, theme.text).valign(VAlign::Center),
-            );
-            y += 32.0;
-            let msg = "旧バージョンで外部Webアクセスを有効にしていた場合も、このバージョンへ更新すると既定で無効になります。ここで明示的にチェックした場合のみ有効になります。旧バージョンの認証情報（remote-auth.json等）は自動的には復元されません。";
+            let msg = "既存のSQLiteデータベースとアップロードファイルはそのまま引き継がれます。データの削除や変換は行いません。";
             let (_, dh) = ui.measure(msg, 12.0, 400, Some(iw), true);
             ui.text(Rect::new(ix, y, iw, dh + 4.0), msg, &TextOpt::new(12.0, 400, theme.muted).wrap(true).line_height(18.0));
-            y += dh + 18.0;
-            ui.text(
-                Rect::new(ix, y, iw, 36.0),
-                if enabled { "状態: 有効（ローカルAPIのみ / インターネット公開は未対応）" } else { "状態: 無効（既定）" },
-                &TextOpt::new(12.0, 600, if enabled { theme.accent } else { theme.muted }),
-            );
-            y += 44.0;
-            if ghost_button(ui, id_str("settings.legacy_remote.toggle"), Rect::new(ix, y, 220.0, 38.0), if enabled { "外部Webアクセスを無効にする" } else { "外部Webアクセスを有効にする" }, &theme, enabled) {
-                set_setting(state, "remote_access_enabled", if enabled { "false" } else { "true" });
-                state.toast(if enabled { "外部Webアクセスを無効にしました" } else { "外部Webアクセスを有効にしました（ローカルAPIのみ）" });
-                need_repaint = true;
-            }
-            y += 62.0;
+            y += dh + 26.0;
 
             // ---- Backup & restore ----
             ui.stroke(Rect::new(ix, y, iw, 1.0), 0.0, theme.border, 1.0);
@@ -533,7 +679,7 @@ pub fn draw(ui: &mut Ui, state: &mut AppState) {
                 }
                 need_repaint = true;
             }
-            y += 60.0;
+            y += 58.0;
 
             // ---- Maintenance ----
             section_heading(ui, ix, y, iw, "メンテナンス", &theme);
@@ -565,12 +711,13 @@ pub fn draw(ui: &mut Ui, state: &mut AppState) {
                 }
                 need_repaint = true;
             }
+            y += 38.0;
         }
         _ => {
-            // Plugins panel
-            section_heading(ui, ix, y, iw, "プラグイン", &theme);
+            // Plugins panel (Beta)
+            section_heading(ui, ix, y, iw, "プラグイン（Beta機能）", &theme);
             y += 26.0;
-            let msg = "このRustネイティブ版では新しいRustプラグイン方式を採用しています。既存のHTMLプラグインはそのままでは動作しません（移植方法は skills/sparkle-plugin-author/SKILL.md を参照）。";
+            let msg = "プラグイン機能は Beta です。Rustプラグイン方式（テーマ / 機能パネル）に対応しています。既存のHTMLプラグインは動作しません（移植方法は skills/sparkle-plugin-author/SKILL.md を参照）。";
             let (_, dh) = ui.measure(msg, 12.0, 400, Some(iw), true);
             ui.text(Rect::new(ix, y, iw, dh + 4.0), msg, &TextOpt::new(12.0, 400, theme.muted).wrap(true).line_height(18.0));
             y += dh + 18.0;
@@ -583,37 +730,30 @@ pub fn draw(ui: &mut Ui, state: &mut AppState) {
                     let row = Rect::new(ix, y, iw, 54.0);
                     let row_id = hash_id(id_str("settings.plugin.row"), p.id.as_bytes());
                     let row_resp = ui.interact(row, row_id);
-                    if row_resp.hovered && !p.legacy && p.kind == "feature" {
+                    let openable = !p.legacy && p.kind == "feature";
+                    if row_resp.hovered && openable {
                         ui.mark_hand(true);
                     }
-                    ui.round(row, 10.0, if row_resp.hovered && !p.legacy && p.kind == "feature" { theme.bg } else { theme.bg });
+                    ui.round(row, 10.0, theme.bg);
                     ui.stroke(row, 10.0, theme.border, 1.0);
-                    ui.text(Rect::new(row.x + 12.0, row.y + 8.0, row.w - 300.0, 20.0), &p.name, &TextOpt::new(14.0, 600, theme.text).ellipsis(true));
+                    ui.text(Rect::new(row.x + 12.0, row.y + 8.0, row.w - 330.0, 20.0), &p.name, &TextOpt::new(14.0, 600, theme.text).ellipsis(true));
                     let mut sub = format!(
                         "v{} / {} / {}",
                         p.version,
                         p.kind,
                         if p.legacy { "legacy html".to_string() } else { p.id.clone() }
                     );
-                    if !p.legacy && p.kind == "feature" {
+                    if openable {
                         sub.push_str(" ・ クリックで開く");
                     }
-                    ui.text(Rect::new(row.x + 12.0, row.y + 28.0, row.w - 300.0, 18.0), &sub, &TextOpt::new(11.0, 400, theme.muted));
+                    ui.text(Rect::new(row.x + 12.0, row.y + 28.0, row.w - 330.0, 18.0), &sub, &TextOpt::new(11.0, 400, theme.muted));
                     let effective_enabled = !p.legacy && !state.disabled_plugins.contains(&p.id);
-                    let badge = Rect::new(row.right() - 136.0, row.y + 14.0, 124.0, 24.0);
-                    if row_resp.clicked
-                        && !p.legacy
-                        && p.kind == "feature"
-                        && !badge.contains(ui.input.mouse_x, ui.input.mouse_y)
-                    {
-                        state.navigate(Page::Plugin(p.id.clone()));
-                        need_repaint = true;
-                        break;
-                    }
+                    let badge = Rect::new(row.right() - 190.0, row.y + 14.0, 118.0, 24.0);
+                    let del_rect = Rect::new(row.right() - 64.0, row.y + 12.0, 52.0, 28.0);
                     let (label, fg, bg) = if p.legacy {
                         ("旧HTML形式（要移植）", theme.muted, theme.bg)
                     } else if effective_enabled {
-                        ("有効", theme.accent, theme.accent_soft)
+                        ("有効（Beta）", theme.accent, theme.accent_soft)
                     } else {
                         ("無効", theme.muted, theme.bg)
                     };
@@ -638,15 +778,45 @@ pub fn draw(ui: &mut Ui, state: &mut AppState) {
                         state.save_ui_state();
                         need_repaint = true;
                     }
+                    // Delete button
+                    let dr = ui.interact(del_rect, hash_id(id_str("settings.plugin.delete"), p.id.as_bytes()));
+                    if dr.hovered {
+                        ui.mark_hand(true);
+                        ui.round(del_rect, 8.0, theme.surface_hover);
+                    }
+                    ui.stroke(del_rect, 8.0, if dr.hovered { theme.danger } else { theme.border_strong }, 1.0);
+                    ui.text(
+                        del_rect,
+                        "削除",
+                        &TextOpt::new(12.0, 600, theme.danger).align(HAlign::Center).valign(VAlign::Center),
+                    );
+                    if dr.clicked {
+                        state.confirm = Some(crate::app::ConfirmDialog {
+                            title: "プラグインを削除".into(),
+                            message: format!("「{}」を plugins フォルダから削除しますか？", p.name),
+                            confirm_label: "削除".into(),
+                            action: ConfirmAction::DeletePlugin(p.id.clone()),
+                        });
+                        need_repaint = true;
+                    }
+                    if row_resp.clicked && openable && !badge.contains(ui.input.mouse_x, ui.input.mouse_y) && !del_rect.contains(ui.input.mouse_x, ui.input.mouse_y) {
+                        state.navigate(Page::Plugin(p.id.clone()));
+                        need_repaint = true;
+                        break;
+                    }
+                    if row_resp.clicked && p.legacy && !del_rect.contains(ui.input.mouse_x, ui.input.mouse_y) {
+                        state.toast("旧HTMLプラグインは動作しません。SKILL.md の移植方法を参照してください。");
+                    }
                     y += 62.0;
                 }
             }
             y += 8.0;
-            if ghost_button(ui, id_str("settings.plugins.reload"), Rect::new(ix, y, 130.0, 38.0), "再読み込み", &theme, false) {
+            if ghost_button(ui, id_str("settings.plugins.reload"), Rect::new(ix, y, 120.0, 38.0), "再読み込み", &theme, false) {
+                state.reload_data();
                 state.toast("プラグイン一覧を更新しました");
                 need_repaint = true;
             }
-            if ghost_button(ui, id_str("settings.plugins.import"), Rect::new(ix + 142.0, y, 170.0, 38.0), "ZIPをインポート", &theme, false) {
+            if ghost_button(ui, id_str("settings.plugins.import"), Rect::new(ix + 132.0, y, 150.0, 38.0), "ZIPをインポート", &theme, false) {
                 if let Some(path) = win::pick_file("プラグインZIPを選択", "ZIPアーカイブ (*.zip)\0*.zip\0\0") {
                     match crate::plugins::import_zip(std::path::Path::new(&path)) {
                         Ok(name) => state.toast(&format!("プラグイン {name} をインポートしました")),
@@ -655,12 +825,38 @@ pub fn draw(ui: &mut Ui, state: &mut AppState) {
                     need_repaint = true;
                 }
             }
+            if ghost_button(ui, id_str("settings.plugins.open_folder"), Rect::new(ix + 294.0, y, 200.0, 38.0), "プラグインフォルダーを開く", &theme, false) {
+                let dir = crate::plugins::plugins_dir_path();
+                let _ = win::open_folder(&dir.to_string_lossy());
+            }
+            y += 38.0;
         }
     }
 
-    ui.scroll_end(scroll_id, viewport, (top + card_h + 80.0).max(ui_h), &theme);
+    // Adjust card height to the content bottom + bottom padding (same as top/left/right).
+    let used_h = (y - card_y) + 28.0;
+    let mut final_h = card_h;
+    if (used_h - card_h).abs() > 1.5 {
+        state.settings_heights.insert(cat.clone(), used_h);
+        final_h = used_h;
+        need_repaint = true;
+    }
+    ui.scroll_end(scroll_id, viewport, (top + final_h + 24.0).max(ui_h), &theme);
+
+    // Dropdown overlay is drawn after the card/page content so it always sits on top.
+    ui.input_blocked = false;
+    if let Some(ov) = overlay {
+        if draw_select_overlay(ui, state, ov, &theme) {
+            need_repaint = true;
+        }
+    }
+    if let Some(key) = cat_clicked {
+        state.settings_category = key;
+        state.settings_open_select = None;
+        state.settings_status.clear();
+        need_repaint = true;
+    }
     let _ = TextInputStyle::dark(&theme);
-    let _ = ConfirmAction::PluginsReload;
     if need_repaint {
         win::invalidate(ui.hwnd);
     }

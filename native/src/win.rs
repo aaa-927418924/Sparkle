@@ -121,6 +121,132 @@ pub fn pick_file(title: &str, filter: &str) -> Option<String> {
     }
 }
 
+pub const WM_APP_TRAY: u32 = 0x8004;
+
+pub fn create_app_icon() -> Option<HICON> {
+    use windows::Win32::Graphics::Gdi::{
+        CreateBitmap, CreateDIBSection, DeleteObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HGDIOBJ,
+    };
+    let bytes = include_bytes!("../../Icon.png");
+    let img = image::load_from_memory(bytes).ok()?.resize_exact(32, 32, image::imageops::FilterType::Lanczos3).to_rgba8();
+    unsafe {
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: 32,
+                biHeight: -32,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+        let color = CreateDIBSection(None, &bmi, DIB_RGB_COLORS, &mut bits, None, 0).ok()?;
+        if bits.is_null() {
+            return None;
+        }
+        let px = std::slice::from_raw_parts_mut(bits as *mut u8, 32 * 32 * 4);
+        for (i, p) in img.pixels().enumerate() {
+            let a = p[3] as u32;
+            px[i * 4] = (p[2] as u32 * a / 255) as u8;
+            px[i * 4 + 1] = (p[1] as u32 * a / 255) as u8;
+            px[i * 4 + 2] = (p[0] as u32 * a / 255) as u8;
+            px[i * 4 + 3] = a as u8;
+        }
+        let mask_bits = [0u8; 32 * 32 / 8];
+        let mask = CreateBitmap(32, 32, 1, 1, Some(mask_bits.as_ptr() as *const core::ffi::c_void));
+        let info = ICONINFO {
+            fIcon: windows::core::BOOL(1),
+            xHotspot: 0,
+            yHotspot: 0,
+            hbmMask: mask,
+            hbmColor: color,
+        };
+        let icon = CreateIconIndirect(&info).ok();
+        let _ = DeleteObject(HGDIOBJ(color.0));
+        let _ = DeleteObject(HGDIOBJ(mask.0));
+        icon
+    }
+}
+
+fn tray_nid(hwnd: HWND) -> NOTIFYICONDATAW {
+    let mut nid = NOTIFYICONDATAW::default();
+    nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+    nid.hWnd = hwnd;
+    nid.uID = 1;
+    nid
+}
+
+pub fn tray_add(hwnd: HWND, icon: Option<HICON>) {
+    let mut nid = tray_nid(hwnd);
+    nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+    nid.uCallbackMessage = WM_APP_TRAY;
+    nid.hIcon = match icon {
+        Some(i) if !i.is_invalid() => i,
+        _ => unsafe { LoadIconW(None, IDI_APPLICATION).unwrap_or_default() },
+    };
+    for (i, c) in "Sparkle".encode_utf16().enumerate() {
+        if i < nid.szTip.len() - 1 {
+            nid.szTip[i] = c;
+        }
+    }
+    unsafe {
+        let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+    }
+}
+
+pub fn tray_remove(hwnd: HWND) {
+    let nid = tray_nid(hwnd);
+    unsafe {
+        let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+    }
+}
+
+/// Show the tray context menu at the cursor. Returns 1 = open, 2 = quit, 0 = dismissed.
+pub fn tray_menu(hwnd: HWND) -> u32 {
+    unsafe {
+        let Ok(menu) = CreatePopupMenu() else { return 0 };
+        let _ = AppendMenuW(menu, MF_STRING, 1, w!("Sparkle を開く"));
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        let _ = AppendMenuW(menu, MF_STRING, 2, w!("終了"));
+        let mut pt = windows::Win32::Foundation::POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let _ = SetForegroundWindow(hwnd);
+        let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, Some(0), hwnd, None).0 as u32;
+        let _ = DestroyMenu(menu);
+        let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+        cmd
+    }
+}
+
+pub fn pick_save_file(title: &str, default_name: &str, filter: &str) -> Option<String> {
+    use windows::Win32::UI::Controls::Dialogs::{GetSaveFileNameW, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW};
+    unsafe {
+        let mut file_buf = vec![0u16; 4096];
+        for (i, ch) in default_name.encode_utf16().enumerate() {
+            if i < file_buf.len() - 1 {
+                file_buf[i] = ch;
+            }
+        }
+        let filter_wide: Vec<u16> = filter.encode_utf16().chain(std::iter::once(0)).collect();
+        let title_wide = wide(title);
+        let mut ofn = OPENFILENAMEW::default();
+        ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+        ofn.lpstrFile = windows::core::PWSTR(file_buf.as_mut_ptr());
+        ofn.nMaxFile = file_buf.len() as u32;
+        ofn.lpstrFilter = PCWSTR(filter_wide.as_ptr());
+        ofn.lpstrTitle = PCWSTR(title_wide.as_ptr());
+        ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
+        if GetSaveFileNameW(&mut ofn).as_bool() {
+            Some(from_wide(&file_buf))
+        } else {
+            None
+        }
+    }
+}
+
 pub fn set_hand_cursor(hand: bool) {
     unsafe {
         let id = if hand { IDC_HAND } else { IDC_ARROW };

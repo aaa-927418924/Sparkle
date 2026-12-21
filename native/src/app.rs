@@ -347,6 +347,7 @@ pub struct App {
     pub wrote_startup: bool,
     pub dragging_scroll: Option<(u64, f32, f32)>,
     pub timer_active: bool,
+    pub quitting: bool,
     pub stage_log: Vec<(String, f64)>,
 }
 
@@ -562,12 +563,15 @@ pub fn run_app() -> Result<(), String> {
             wrote_startup: false,
             dragging_scroll: None,
             timer_active: false,
+            quitting: false,
             stage_log,
         });
         let ptr = Box::into_raw(app);
         APP_PTR = ptr;
         let app_ref = &mut *ptr;
         app_ref.ui.hwnd = hwnd;
+        let tray_icon = win::create_app_icon();
+        win::tray_add(hwnd, tray_icon);
         app_ref.stage_log.push(("app_boxed".into(), (start.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0));
         let _ = DragAcceptFiles(hwnd, true);
         let _ = InvalidateRect(Some(hwnd), None, false);
@@ -763,6 +767,28 @@ unsafe fn hit_test(app: &App, lparam: LPARAM) -> LRESULT {
         }
     }
     LRESULT(HTCLIENT as isize)
+}
+
+unsafe fn restore_from_tray(hwnd: HWND) {
+    let _ = ShowWindow(hwnd, SW_SHOW);
+    let _ = ShowWindow(hwnd, SW_RESTORE);
+    let _ = SetForegroundWindow(hwnd);
+}
+
+unsafe fn handle_tray(app: &mut App, lparam: LPARAM) {
+    let ev = (lparam.0 & 0xFFFF) as u32;
+    match ev {
+        WM_LBUTTONUP | WM_LBUTTONDBLCLK => restore_from_tray(app.hwnd),
+        WM_RBUTTONUP | WM_CONTEXTMENU => match win::tray_menu(app.hwnd) {
+            1 => restore_from_tray(app.hwnd),
+            2 => {
+                app.quitting = true;
+                let _ = PostMessageW(Some(app.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+            _ => {}
+        },
+        _ => {}
+    }
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -998,11 +1024,24 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 LRESULT(0)
             }
         }
+        crate::win::WM_APP_TRAY => {
+            handle_tray(app, lparam);
+            LRESULT(0)
+        }
         WM_CLOSE => {
-            let _ = DestroyWindow(hwnd);
+            if app.state.setting_bool("close_to_tray", true) && !app.quitting {
+                if app.state.note_editor.dirty {
+                    app.state.save_note_editor();
+                }
+                app.save_ui_state();
+                let _ = ShowWindow(hwnd, SW_HIDE);
+            } else {
+                let _ = DestroyWindow(hwnd);
+            }
             LRESULT(0)
         }
         WM_DESTROY => {
+            win::tray_remove(hwnd);
             if app.state.note_editor.dirty {
                 app.state.save_note_editor();
             }

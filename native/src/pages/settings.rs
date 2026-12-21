@@ -172,12 +172,14 @@ pub fn draw(ui: &mut Ui, state: &mut AppState) {
     }
 
     let cat = state.settings_category.clone();
+    let plugin_count = if cat == "plugins" { crate::plugins::scan_plugins().len() as f32 } else { 0.0 };
     let card_h = match cat.as_str() {
-        "general" => 650.0,
+        "general" => 740.0,
         "theme" => 340.0,
         "connections" => 360.0,
         "ai" => 470.0,
-        "advanced" => 470.0,
+        "advanced" => 760.0,
+        "plugins" => (180.0 + plugin_count * 62.0).max(360.0),
         _ => 420.0,
     };
     let scroll_id = id_str("settings.scroll");
@@ -273,6 +275,19 @@ pub fn draw(ui: &mut Ui, state: &mut AppState) {
             ui.text(
                 Rect::new(ix + 28.0, y, iw - 28.0, 22.0),
                 "Windows へのサインイン時に自動起動する",
+                &TextOpt::new(14.0, 400, theme.text).valign(VAlign::Center),
+            );
+            y += 42.0;
+            let tray_close = state.setting_bool("close_to_tray", true);
+            let chk_tray = Rect::new(ix, y + 2.0, 18.0, 18.0);
+            if super::checkbox(ui, id_str("settings.close_to_tray"), chk_tray, tray_close, &theme) {
+                set_setting(state, "close_to_tray", if tray_close { "false" } else { "true" });
+                state.toast(if tray_close { "閉じたら終了するようにしました" } else { "閉じるときはトレイに常駐するようにしました" });
+                need_repaint = true;
+            }
+            ui.text(
+                Rect::new(ix + 28.0, y, iw - 28.0, 22.0),
+                "ウィンドウを閉じたときはトレイに常駐する",
                 &TextOpt::new(14.0, 400, theme.text).valign(VAlign::Center),
             );
             y += 46.0;
@@ -484,6 +499,70 @@ pub fn draw(ui: &mut Ui, state: &mut AppState) {
             if ghost_button(ui, id_str("settings.legacy_remote.toggle"), Rect::new(ix, y, 220.0, 38.0), if enabled { "外部Webアクセスを無効にする" } else { "外部Webアクセスを有効にする" }, &theme, enabled) {
                 set_setting(state, "remote_access_enabled", if enabled { "false" } else { "true" });
                 state.toast(if enabled { "外部Webアクセスを無効にしました" } else { "外部Webアクセスを有効にしました（ローカルAPIのみ）" });
+                need_repaint = true;
+            }
+            y += 62.0;
+
+            // ---- Backup & restore ----
+            ui.stroke(Rect::new(ix, y, iw, 1.0), 0.0, theme.border, 1.0);
+            y += 20.0;
+            section_heading(ui, ix, y, iw, "バックアップ", &theme);
+            y += 26.0;
+            let binfo = "クリップDB・アップロード画像・プラグイン・UI状態をZIPに書き出します。復元すると現在のデータはバックアップの内容に置き換わります。";
+            let (_, dh) = ui.measure(binfo, 12.0, 400, Some(iw), true);
+            ui.text(Rect::new(ix, y, iw, dh + 4.0), binfo, &TextOpt::new(12.0, 400, theme.muted).wrap(true).line_height(18.0));
+            y += dh + 14.0;
+            if ghost_button(ui, id_str("settings.backup.export"), Rect::new(ix, y, 200.0, 38.0), "バックアップを書き出す", &theme, false) {
+                let default_name = format!("Sparkle-backup-{}.zip", super::today_ymd());
+                if let Some(path) = win::pick_save_file("バックアップの保存先", &default_name, "ZIPアーカイブ (*.zip)\0*.zip\0\0") {
+                    match crate::backup::export_backup(&state.conn, std::path::Path::new(&path)) {
+                        Ok(msg) => state.toast(&msg),
+                        Err(e) => state.toast(&format!("バックアップに失敗しました: {e}")),
+                    }
+                }
+                need_repaint = true;
+            }
+            if ghost_button(ui, id_str("settings.backup.restore"), Rect::new(ix + 212.0, y, 200.0, 38.0), "バックアップから復元", &theme, true) {
+                if let Some(path) = win::pick_file("バックアップZIPを選択", "ZIPアーカイブ (*.zip)\0*.zip\0\0") {
+                    match crate::backup::restore_backup(state, std::path::Path::new(&path)) {
+                        Ok(msg) => state.toast(&msg),
+                        Err(e) => state.toast(&format!("復元に失敗しました: {e}")),
+                    }
+                    ui.theme = crate::plugins::resolve_theme(&state.data.settings, &state.disabled_plugins);
+                    state.plugin_panel_cache = None;
+                }
+                need_repaint = true;
+            }
+            y += 60.0;
+
+            // ---- Maintenance ----
+            section_heading(ui, ix, y, iw, "メンテナンス", &theme);
+            y += 26.0;
+            if ghost_button(ui, id_str("settings.maint.dedupe"), Rect::new(ix, y, 190.0, 38.0), "重複クリップを整理", &theme, false) {
+                match crate::db::dedupe_clips(&state.conn) {
+                    Ok(n) => {
+                        state.reload_data();
+                        state.toast(&format!("重複クリップを{n}件削除しました"));
+                    }
+                    Err(e) => state.toast(&format!("整理に失敗しました: {e}")),
+                }
+                need_repaint = true;
+            }
+            if ghost_button(ui, id_str("settings.maint.tags"), Rect::new(ix + 202.0, y, 190.0, 38.0), "未使用タグを削除", &theme, false) {
+                match crate::db::delete_unused_tags(&state.conn) {
+                    Ok(n) => {
+                        state.reload_data();
+                        state.toast(&format!("未使用タグを{n}件削除しました"));
+                    }
+                    Err(e) => state.toast(&format!("削除に失敗しました: {e}")),
+                }
+                need_repaint = true;
+            }
+            if ghost_button(ui, id_str("settings.maint.vacuum"), Rect::new(ix + 404.0, y, 170.0, 38.0), "DBを最適化 (VACUUM)", &theme, false) {
+                match crate::db::vacuum_db(&state.conn) {
+                    Ok(()) => state.toast("データベースを最適化しました"),
+                    Err(e) => state.toast(&format!("最適化に失敗しました: {e}")),
+                }
                 need_repaint = true;
             }
         }

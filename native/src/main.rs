@@ -2,6 +2,7 @@
 
 mod app;
 mod api_server;
+mod backup;
 mod db;
 mod export;
 mod gfx;

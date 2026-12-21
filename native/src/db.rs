@@ -1055,3 +1055,30 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+pub fn dedupe_clips(conn: &Connection) -> rusqlite::Result<usize> {
+    let mut stmt = conn.prepare(
+        "SELECT url, MAX(id) FROM clips WHERE url IS NOT NULL AND trim(url) != '' GROUP BY url HAVING COUNT(*) > 1",
+    )?;
+    let dups: Vec<(String, i64)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .flatten()
+        .collect();
+    drop(stmt);
+    let mut removed = 0usize;
+    for (url, keep) in dups {
+        removed += conn.execute("DELETE FROM clips WHERE url = ? AND id != ?", params![url, keep])?;
+    }
+    Ok(removed)
+}
+
+pub fn delete_unused_tags(conn: &Connection) -> rusqlite::Result<usize> {
+    conn.execute(
+        "DELETE FROM tags WHERE id NOT IN (SELECT DISTINCT tag_id FROM clip_tags)",
+        [],
+    )
+}
+
+pub fn vacuum_db(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch("VACUUM")
+}

@@ -208,9 +208,12 @@ pub fn resolve_theme(settings: &HashMap<String, String>, disabled: &HashSet<Stri
 /// Import a native Rust plugin ZIP into the user plugin directory using
 /// PowerShell's built-in archive extraction. Returns the plugin display name.
 pub fn import_zip(zip_path: &Path) -> Result<String, String> {
+    import_zip_to(zip_path, &paths::plugins_dir())
+}
+
+pub fn import_zip_to(zip_path: &Path, root: &Path) -> Result<String, String> {
     let text = zip_path.to_string_lossy().to_string();
-    let root = paths::plugins_dir();
-    std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(root).map_err(|e| e.to_string())?;
     let tmp = root.join(format!("._import-{}", std::process::id()));
     if tmp.exists() {
         let _ = std::fs::remove_dir_all(&tmp);
@@ -271,4 +274,70 @@ pub fn import_zip(zip_path: &Path) -> Result<String, String> {
         cleanup(&tmp);
     }
     Ok(name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_zip(dir: &Path, name: &str, files: &[(&str, &str)]) -> std::path::PathBuf {
+        let src = dir.join(format!("src-{name}"));
+        let _ = std::fs::remove_dir_all(&src);
+        std::fs::create_dir_all(&src).unwrap();
+        for (file, content) in files {
+            std::fs::write(src.join(file), content).unwrap();
+        }
+        let zip = dir.join(format!("{name}.zip"));
+        let _ = std::fs::remove_file(&zip);
+        let status = std::process::Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-Command",
+                &format!(
+                    "Compress-Archive -Path '{}' -DestinationPath '{}' -Force",
+                    src.join("*").to_string_lossy(),
+                    zip.to_string_lossy()
+                ),
+            ])
+            .status()
+            .unwrap();
+        assert!(status.success(), "Compress-Archive failed");
+        zip
+    }
+
+    #[test]
+    fn zip_import_accepts_rust_plugin_and_rejects_legacy_html() {
+        let dir = std::env::temp_dir().join(format!("sparkle-plugin-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let root = dir.join("plugins");
+        std::fs::create_dir_all(&root).unwrap();
+
+        let rust_manifest = r#"{"id":"ocean-night","name":"Ocean Night","version":"1.0.0","api_version":1,"engine":"rust","type":"theme"}"#;
+        let theme = r##"{"colors":{"background":"#101820"}}"##;
+        let zip = make_zip(&dir, "rust-theme", &[("manifest.json", rust_manifest), ("theme.json", theme)]);
+        let name = import_zip_to(&zip, &root).unwrap();
+        assert_eq!(name, "Ocean Night");
+        assert!(root.join("ocean-night").join("manifest.json").exists());
+        assert!(root.join("ocean-night").join("theme.json").exists());
+
+        let legacy_manifest = r#"{"id":"ai-chat","name":"AI Chat","version":"3.2.9","api_version":5,"type":"feature"}"#;
+        let legacy_zip = make_zip(&dir, "legacy", &[("manifest.json", legacy_manifest), ("panel.html", "<html></html>")]);
+        let err = import_zip_to(&legacy_zip, &root).expect_err("legacy HTML plugin must be rejected");
+        assert!(err.contains("SKILL.md"), "unexpected error: {err}");
+        assert!(!root.join("ai-chat").exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn zip_import_rejects_invalid_id() {
+        let dir = std::env::temp_dir().join(format!("sparkle-plugin-test-id-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let root = dir.join("plugins");
+        std::fs::create_dir_all(&root).unwrap();
+        let manifest = r#"{"id":"Bad Id!","name":"Bad","version":"1.0.0","engine":"rust","type":"theme"}"#;
+        let zip = make_zip(&dir, "bad", &[("manifest.json", manifest)]);
+        assert!(import_zip_to(&zip, &root).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

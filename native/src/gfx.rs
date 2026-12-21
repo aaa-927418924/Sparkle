@@ -643,6 +643,31 @@ impl Renderer {
         }
     }
 
+    /// Fill a rectangle with independent corner radii `[top_left, top_right,
+    /// bottom_right, bottom_left]`. Zero disables rounding for that corner.
+    pub fn fill_round_rect_corners(&mut self, rect: Rect, radii: [f32; 4], color: Color) {
+        if rect.w <= 0.0 || rect.h <= 0.0 || color.a() == 0 {
+            return;
+        }
+        if radii.iter().all(|r| *r <= 0.01) {
+            self.fill_rect(rect, color);
+            return;
+        }
+        let pad = 1.0;
+        let bounds = Rect::new(rect.x - pad, rect.y - pad, rect.w + pad * 2.0, rect.h + pad * 2.0);
+        let mode = self.clip_mode(bounds);
+        if mode == ClipMode::Skip {
+            return;
+        }
+        let Some(path) = rounded_rect_path_corners(rect, radii) else { return };
+        let paint = Self::paint_for(color);
+        let transform = Transform::from_scale(self.scale(), self.scale());
+        let mask = if mode == ClipMode::Mask { self.mask_cache.as_ref().map(|(_, m)| m) } else { None };
+        if let Some(pm) = self.pixmap.as_mut() {
+            pm.fill_path(&path, &paint, FillRule::Winding, transform, mask);
+        }
+    }
+
     pub fn stroke_rect(&mut self, rect: Rect, radius: f32, color: Color, width: f32) {
         if rect.w <= 0.0 || rect.h <= 0.0 || width <= 0.0 || color.a() == 0 {
             return;
@@ -966,6 +991,39 @@ fn blit_glyph(pixels: &mut [u8], pw: i32, ph: i32, clip: Option<ClipPx>, x: i32,
             pixels[di + 3] = (sa + pixels[di + 3] as u32 * inv / 255).min(255) as u8;
         }
     }
+}
+
+fn rounded_rect_path_corners(rect: Rect, radii: [f32; 4]) -> Option<Path> {
+    if rect.w <= 0.0 || rect.h <= 0.0 {
+        return None;
+    }
+    let max_r = (rect.w * 0.5).min(rect.h * 0.5);
+    let tl = radii[0].clamp(0.0, max_r);
+    let tr = radii[1].clamp(0.0, max_r);
+    let br = radii[2].clamp(0.0, max_r);
+    let bl = radii[3].clamp(0.0, max_r);
+    let (x0, y0, x1, y1) = (rect.x, rect.y, rect.x + rect.w, rect.y + rect.h);
+    let k = 0.55228475;
+    let mut pb = PathBuilder::new();
+    pb.move_to(x0 + tl, y0);
+    pb.line_to(x1 - tr, y0);
+    if tr > 0.01 {
+        pb.cubic_to(x1 - tr + k * tr, y0, x1, y0 + tr - k * tr, x1, y0 + tr);
+    }
+    pb.line_to(x1, y1 - br);
+    if br > 0.01 {
+        pb.cubic_to(x1, y1 - br + k * br, x1 - br + k * br, y1, x1 - br, y1);
+    }
+    pb.line_to(x0 + bl, y1);
+    if bl > 0.01 {
+        pb.cubic_to(x0 + bl - k * bl, y1, x0, y1 - bl + k * bl, x0, y1 - bl);
+    }
+    pb.line_to(x0, y0 + tl);
+    if tl > 0.01 {
+        pb.cubic_to(x0, y0 + tl - k * tl, x0 + tl - k * tl, y0, x0 + tl, y0);
+    }
+    pb.close();
+    pb.finish()
 }
 
 fn rounded_rect_path(rect: Rect, radius: f32) -> Option<Path> {

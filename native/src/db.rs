@@ -478,36 +478,105 @@ pub fn toggle_favorite(conn: &Connection, clip_id: i64) -> rusqlite::Result<bool
     Ok(value != 0)
 }
 
+fn with_savepoint<T, F>(conn: &Connection, name: &str, f: F) -> rusqlite::Result<T>
+where
+    F: FnOnce() -> rusqlite::Result<T>,
+{
+    conn.execute_batch(&format!("SAVEPOINT {name}"))?;
+    match f() {
+        Ok(v) => {
+            conn.execute_batch(&format!("RELEASE {name}"))?;
+            Ok(v)
+        }
+        Err(e) => {
+            let _ = conn.execute_batch(&format!("ROLLBACK TO {name}; RELEASE {name}"));
+            Err(e)
+        }
+    }
+}
+
+fn table_exists(conn: &Connection, name: &str) -> bool {
+    conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?",
+        params![name],
+        |r| r.get::<_, i64>(0),
+    )
+    .map(|n| n > 0)
+    .unwrap_or(false)
+}
+
 pub fn delete_clip(conn: &Connection, clip_id: i64) -> rusqlite::Result<()> {
-    conn.execute("DELETE FROM clips WHERE id = ?", params![clip_id])?;
-    Ok(())
+    with_savepoint(conn, "sp_delete_clip", || {
+        // Clear referencing rows explicitly. Legacy databases carry triggers
+        // (`INSERT OR REPLACE INTO search_index_meta`) that fail when fired as
+        // an ON DELETE SET NULL foreign-key action, so do the updates/deletes
+        // as top-level statements inside this savepoint instead.
+        conn.execute("UPDATE tasks SET clip_id = NULL WHERE clip_id = ?", params![clip_id])?;
+        conn.execute("DELETE FROM note_clips WHERE clip_id = ?", params![clip_id])?;
+        conn.execute("DELETE FROM project_clips WHERE clip_id = ?", params![clip_id])?;
+        conn.execute("DELETE FROM clip_tags WHERE clip_id = ?", params![clip_id])?;
+        conn.execute("DELETE FROM profile_picks WHERE clip_id = ?", params![clip_id])?;
+        conn.execute("DELETE FROM clips WHERE id = ?", params![clip_id])?;
+        prune_unused_tags(conn)?;
+        Ok(())
+    })
 }
 
 pub fn delete_note(conn: &Connection, id: i64) -> rusqlite::Result<()> {
-    conn.execute("DELETE FROM notes WHERE id = ?", params![id])?;
-    Ok(())
+    with_savepoint(conn, "sp_delete_note", || {
+        conn.execute("DELETE FROM note_clips WHERE note_id = ?", params![id])?;
+        conn.execute("DELETE FROM project_notes WHERE note_id = ?", params![id])?;
+        conn.execute("DELETE FROM task_notes WHERE note_id = ?", params![id])?;
+        conn.execute("DELETE FROM notes WHERE id = ?", params![id])?;
+        Ok(())
+    })
 }
 
 pub fn delete_task(conn: &Connection, id: i64) -> rusqlite::Result<()> {
-    conn.execute("DELETE FROM tasks WHERE id = ?", params![id])?;
-    Ok(())
+    with_savepoint(conn, "sp_delete_task", || {
+        conn.execute("UPDATE notes SET task_id = NULL WHERE task_id = ?", params![id])?;
+        conn.execute("DELETE FROM task_notes WHERE task_id = ?", params![id])?;
+        conn.execute("DELETE FROM project_tasks WHERE task_id = ?", params![id])?;
+        conn.execute("DELETE FROM tasks WHERE id = ?", params![id])?;
+        Ok(())
+    })
 }
 
 pub fn delete_project(conn: &Connection, id: i64) -> rusqlite::Result<()> {
-    conn.execute("DELETE FROM projects WHERE id = ?", params![id])?;
-    Ok(())
+    with_savepoint(conn, "sp_delete_project", || {
+        // See delete_clip: perform the ON DELETE SET NULL updates of legacy
+        // `project_id` columns ourselves before removing the project row.
+        conn.execute("UPDATE clips SET project_id = NULL WHERE project_id = ?", params![id])?;
+        conn.execute("UPDATE tasks SET project_id = NULL WHERE project_id = ?", params![id])?;
+        conn.execute("UPDATE notes SET project_id = NULL WHERE project_id = ?", params![id])?;
+        conn.execute("DELETE FROM project_clips WHERE project_id = ?", params![id])?;
+        conn.execute("DELETE FROM project_tasks WHERE project_id = ?", params![id])?;
+        conn.execute("DELETE FROM project_notes WHERE project_id = ?", params![id])?;
+        if table_exists(conn, "project_assistant_messages") {
+            conn.execute("DELETE FROM project_assistant_messages WHERE project_id = ?", params![id])?;
+        }
+        if table_exists(conn, "project_assistant_action_proposals") {
+            conn.execute("DELETE FROM project_assistant_action_proposals WHERE project_id = ?", params![id])?;
+        }
+        conn.execute("DELETE FROM projects WHERE id = ?", params![id])?;
+        Ok(())
+    })
 }
 
 pub fn delete_category(conn: &Connection, id: i64) -> rusqlite::Result<()> {
-    conn.execute("UPDATE clips SET category_id = NULL WHERE category_id = ?", params![id])?;
-    conn.execute("DELETE FROM categories WHERE id = ?", params![id])?;
-    Ok(())
+    with_savepoint(conn, "sp_delete_category", || {
+        conn.execute("UPDATE clips SET category_id = NULL WHERE category_id = ?", params![id])?;
+        conn.execute("DELETE FROM categories WHERE id = ?", params![id])?;
+        Ok(())
+    })
 }
 
 pub fn delete_tag(conn: &Connection, id: i64) -> rusqlite::Result<()> {
-    conn.execute("DELETE FROM clip_tags WHERE tag_id = ?", params![id])?;
-    conn.execute("DELETE FROM tags WHERE id = ?", params![id])?;
-    Ok(())
+    with_savepoint(conn, "sp_delete_tag", || {
+        conn.execute("DELETE FROM clip_tags WHERE tag_id = ?", params![id])?;
+        conn.execute("DELETE FROM tags WHERE id = ?", params![id])?;
+        Ok(())
+    })
 }
 
 pub fn create_task(conn: &Connection, title: &str, project_id: Option<i64>) -> rusqlite::Result<i64> {
@@ -889,6 +958,7 @@ pub fn update_clip(conn: &Connection, clip_id: i64, update: &ClipUpdate) -> rusq
         for tid in tag_ids {
             conn.execute("INSERT OR IGNORE INTO clip_tags(clip_id, tag_id) VALUES (?, ?)", params![clip_id, tid])?;
         }
+        prune_unused_tags(conn)?;
     }
     if let Some(project_ids) = &update.project_ids {
         conn.execute("DELETE FROM project_clips WHERE clip_id = ?", params![clip_id])?;
@@ -1070,6 +1140,120 @@ mod tests {
     }
 
     #[test]
+    fn unused_tags_are_pruned_automatically() {
+        let conn = mem();
+        conn.execute("INSERT INTO clips(url, title) VALUES ('https://example.com/a', 'A')", []).unwrap();
+        let c1 = conn.last_insert_rowid();
+        conn.execute("INSERT INTO clips(url, title) VALUES ('https://example.com/b', 'B')", []).unwrap();
+        let c2 = conn.last_insert_rowid();
+        let upd = |tags: &[&str]| ClipUpdate {
+            title: None,
+            comment: None,
+            category: None,
+            tags: Some(tags.iter().map(|s| s.to_string()).collect()),
+            thumbnail_url: None,
+            project_ids: None,
+        };
+        let tag_names = |conn: &Connection| -> Vec<String> {
+            let mut stmt = conn.prepare("SELECT name FROM tags ORDER BY name").unwrap();
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0)).unwrap();
+            rows.flatten().collect()
+        };
+        update_clip(&conn, c1, &upd(&["alpha", "beta"])).unwrap();
+        update_clip(&conn, c2, &upd(&["beta"])).unwrap();
+        assert_eq!(tag_names(&conn), vec!["alpha", "beta"]);
+        // Removing a tag from its last clip deletes the tag row.
+        update_clip(&conn, c1, &upd(&["gamma"])).unwrap();
+        assert_eq!(tag_names(&conn), vec!["beta", "gamma"]);
+        // Deleting the last clip using a tag deletes the tag row.
+        delete_clip(&conn, c2).unwrap();
+        assert_eq!(tag_names(&conn), vec!["gamma"]);
+        update_clip(&conn, c1, &upd(&[])).unwrap();
+        assert!(tag_names(&conn).is_empty());
+    }
+
+    #[test]
+    fn delete_project_and_links_work_with_legacy_search_triggers() {
+        let conn = mem();
+        // Recreate the legacy search index triggers whose INSERT OR REPLACE
+        // statement fails when SQLite runs it inside an FK action.
+        conn.execute_batch(
+            "CREATE TABLE search_index_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);\
+             INSERT INTO search_index_meta(key, value) VALUES ('dirty', '1');\
+             CREATE TRIGGER search_dirty_clips_update AFTER UPDATE ON clips BEGIN \
+               INSERT OR REPLACE INTO search_index_meta(key, value) VALUES ('dirty', '1'); END;\
+             CREATE TRIGGER search_dirty_project_clips_delete AFTER DELETE ON project_clips BEGIN \
+               INSERT OR REPLACE INTO search_index_meta(key, value) VALUES ('dirty', '1'); END;\
+             CREATE TRIGGER search_dirty_projects_delete AFTER DELETE ON projects BEGIN \
+               INSERT OR REPLACE INTO search_index_meta(key, value) VALUES ('dirty', '1'); END;",
+        )
+        .unwrap();
+        let pid = create_project(&conn, "Delete Me", None).unwrap();
+        let keep_pid = create_project(&conn, "Keep", None).unwrap();
+        conn.execute(
+            "INSERT INTO clips(url, title, project_id) VALUES ('https://example.com/x', 'X', ?)",
+            params![pid],
+        )
+        .unwrap();
+        let cid = conn.last_insert_rowid();
+        conn.execute("INSERT INTO project_clips(project_id, clip_id) VALUES (?, ?)", params![pid, cid]).unwrap();
+        conn.execute("INSERT INTO project_clips(project_id, clip_id) VALUES (?, ?)", params![keep_pid, cid]).unwrap();
+        let tid = create_task(&conn, "Task", Some(pid)).unwrap();
+        let nid = create_note(&conn, "Note", "body", Some(pid)).unwrap();
+        conn.execute("INSERT INTO profile_picks(clip_id, position) VALUES (?, 0)", params![cid]).unwrap();
+
+        delete_project(&conn, pid).unwrap();
+        let projects_left: i64 = conn.query_row("SELECT COUNT(*) FROM projects WHERE id = ?", params![pid], |r| r.get(0)).unwrap();
+        assert_eq!(projects_left, 0);
+        // Linked items survive, legacy project_id columns are cleared.
+        for (table, col, id) in [("clips", "project_id", cid), ("tasks", "project_id", tid), ("notes", "project_id", nid)] {
+            let v: Option<i64> = conn
+                .query_row(&format!("SELECT {col} FROM {table} WHERE id = ?"), params![id], |r| r.get(0))
+                .unwrap();
+            assert_eq!(v, None, "{table}.project_id should be cleared");
+        }
+        let join_left: i64 = conn.query_row("SELECT COUNT(*) FROM project_clips WHERE project_id = ?", params![pid], |r| r.get(0)).unwrap();
+        assert_eq!(join_left, 0);
+        let keep_link: i64 = conn.query_row("SELECT COUNT(*) FROM project_clips WHERE project_id = ?", params![keep_pid], |r| r.get(0)).unwrap();
+        assert_eq!(keep_link, 1);
+
+        // Deleting a clip also clears task.clip_id and dependent rows cleanly.
+        conn.execute("UPDATE tasks SET clip_id = ? WHERE id = ?", params![cid, tid]).unwrap();
+        delete_clip(&conn, cid).unwrap();
+        let clip_left: i64 = conn.query_row("SELECT COUNT(*) FROM clips WHERE id = ?", params![cid], |r| r.get(0)).unwrap();
+        assert_eq!(clip_left, 0);
+        let clip_link: Option<i64> = conn.query_row("SELECT clip_id FROM tasks WHERE id = ?", params![tid], |r| r.get(0)).unwrap();
+        assert_eq!(clip_link, None);
+        let picks_left: i64 = conn.query_row("SELECT COUNT(*) FROM profile_picks WHERE clip_id = ?", params![cid], |r| r.get(0)).unwrap();
+        assert_eq!(picks_left, 0);
+    }
+
+    #[test]
+    fn dedupe_clips_keeps_newest_and_prunes_tags() {
+        let conn = mem();
+        conn.execute("INSERT INTO clips(url, title) VALUES ('https://example.com/dup', 'old')", []).unwrap();
+        let old_id = conn.last_insert_rowid();
+        conn.execute("INSERT INTO clips(url, title) VALUES ('https://example.com/dup', 'new')", []).unwrap();
+        let new_id = conn.last_insert_rowid();
+        let upd = ClipUpdate {
+            title: None,
+            comment: None,
+            category: None,
+            tags: Some(vec!["orphan".into()]),
+            thumbnail_url: None,
+            project_ids: None,
+        };
+        update_clip(&conn, old_id, &upd).unwrap();
+        let removed = dedupe_clips(&conn).unwrap();
+        assert_eq!(removed, 1);
+        let (left_id, tags_left): (i64, i64) = conn
+            .query_row("SELECT (SELECT id FROM clips WHERE url = 'https://example.com/dup'), (SELECT COUNT(*) FROM tags)", [], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap();
+        assert_eq!(left_id, new_id);
+        assert_eq!(tags_left, 0);
+    }
+
+    #[test]
     fn import_local_reference_mode_marks_local_clip() {
         let conn = mem();
         let dir = std::env::temp_dir().join(format!("sparkle-test-{}", std::process::id()));
@@ -1089,18 +1273,20 @@ mod tests {
 }
 
 pub fn dedupe_clips(conn: &Connection) -> rusqlite::Result<usize> {
-    let mut stmt = conn.prepare(
-        "SELECT url, MAX(id) FROM clips WHERE url IS NOT NULL AND trim(url) != '' GROUP BY url HAVING COUNT(*) > 1",
-    )?;
-    let dups: Vec<(String, i64)> = stmt
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-        .flatten()
-        .collect();
-    drop(stmt);
+    let ids: Vec<i64> = {
+        let mut stmt = conn.prepare(
+            "SELECT id FROM clips WHERE url IS NOT NULL AND trim(url) != '' \
+             AND id NOT IN (SELECT MAX(id) FROM clips WHERE url IS NOT NULL AND trim(url) != '' GROUP BY url)",
+        )?;
+        let rows = stmt.query_map([], |r| r.get::<_, i64>(0))?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
     let mut removed = 0usize;
-    for (url, keep) in dups {
-        removed += conn.execute("DELETE FROM clips WHERE url = ? AND id != ?", params![url, keep])?;
+    for id in ids {
+        delete_clip(conn, id)?;
+        removed += 1;
     }
+    prune_unused_tags(conn)?;
     Ok(removed)
 }
 
@@ -1109,6 +1295,11 @@ pub fn delete_unused_tags(conn: &Connection) -> rusqlite::Result<usize> {
         "DELETE FROM tags WHERE id NOT IN (SELECT DISTINCT tag_id FROM clip_tags)",
         [],
     )
+}
+
+fn prune_unused_tags(conn: &Connection) -> rusqlite::Result<()> {
+    let _ = delete_unused_tags(conn)?;
+    Ok(())
 }
 
 pub fn vacuum_db(conn: &Connection) -> rusqlite::Result<()> {

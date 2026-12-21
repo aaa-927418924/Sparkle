@@ -1,7 +1,7 @@
 use crate::app::{AppState, ConfirmAction};
 use crate::db::ClipUpdate;
 use crate::gfx::{Color, HAlign, Rect, TextOpt, VAlign};
-use crate::ui::{id_str, TextInputStyle, Ui};
+use crate::ui::{hash_id, id_str, TextInputStyle, Ui};
 use crate::win;
 
 fn modal_button(ui: &mut Ui, rect: Rect, label: &str, primary: bool, danger: bool) -> bool {
@@ -54,19 +54,236 @@ pub fn draw(ui: &mut Ui, state: &mut AppState) {
     }
 }
 
+fn is_leap_year(y: i32) -> bool {
+    (y % 4 == 0 && y % 100 != 0) || y % 400 == 0
+}
+
+fn days_in_month(y: i32, m: u32) -> u32 {
+    match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap_year(y) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 30,
+    }
+}
+
+/// Day of week with Sunday = 0 (Sakamoto's algorithm).
+fn weekday_sun0(y: i32, m: u32, d: u32) -> u32 {
+    const T: [i32; 12] = [0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4];
+    let mut yy = y;
+    if m < 3 {
+        yy -= 1;
+    }
+    let idx = (m.clamp(1, 12) - 1) as usize;
+    (((yy + yy / 4 - yy / 100 + yy / 400 + T[idx] + d as i32) % 7) + 7) as u32 % 7
+}
+
+fn parse_ymd(s: &str) -> Option<(i32, u32, u32)> {
+    let mut it = s.trim().split('-');
+    let y: i32 = it.next()?.parse().ok()?;
+    let m: u32 = it.next()?.parse().ok()?;
+    let d: u32 = it.next()?.parse().ok()?;
+    if (1..=12).contains(&m) && d >= 1 && d <= days_in_month(y, m) {
+        Some((y, m, d))
+    } else {
+        None
+    }
+}
+
+fn today_parts() -> (i32, u32, u32) {
+    parse_ymd(&super::today_ymd()).unwrap_or((2026, 1, 1))
+}
+
+fn format_due_display(due: &str) -> String {
+    match parse_ymd(due) {
+        Some((y, m, d)) => format!("{y}年{m}月{d}日"),
+        None => String::new(),
+    }
+}
+
+fn draw_task_calendar(ui: &mut Ui, state: &mut AppState, modal: &mut crate::app::TaskModal, rect: Rect, theme: &crate::theme::Theme) -> bool {
+    let mut changed = false;
+    ui.shadow(rect, 14.0, 12.0, Color::rgba(0, 0, 0, 110));
+    ui.round(rect, 14.0, theme.surface_raised);
+    ui.stroke(rect, 14.0, theme.border_strong, 1.0);
+
+    let pad = 8.0;
+    let inner_x = rect.x + pad;
+    let inner_w = rect.w - pad * 2.0;
+    let col_w = inner_w / 7.0;
+    let header = Rect::new(inner_x, rect.y + pad, inner_w, 30.0);
+    ui.text(
+        header,
+        &format!("{}年{}月", modal.cal_year, modal.cal_month),
+        &TextOpt::new(14.0, 600, theme.text).align(HAlign::Center).valign(VAlign::Center),
+    );
+    let prev_rect = Rect::new(header.x, header.y, 30.0, 30.0);
+    let next_rect = Rect::new(header.right() - 30.0, header.y, 30.0, 30.0);
+    for (r, id_key, icon, prev) in [
+        (prev_rect, "taskmodal.cal.prev", "back", true),
+        (next_rect, "taskmodal.cal.next", "forward", false),
+    ] {
+        let resp = ui.interact(r, id_str(id_key));
+        if resp.hovered {
+            ui.mark_hand(true);
+            ui.round(r, 8.0, theme.surface_hover);
+        }
+        ui.icon(&mut state.images, icon, Rect::new(r.x + 7.0, r.y + 7.0, 16.0, 16.0), theme.text);
+        if resp.clicked {
+            if prev {
+                if modal.cal_month <= 1 {
+                    modal.cal_month = 12;
+                    modal.cal_year -= 1;
+                } else {
+                    modal.cal_month -= 1;
+                }
+            } else if modal.cal_month >= 12 {
+                modal.cal_month = 1;
+                modal.cal_year += 1;
+            } else {
+                modal.cal_month += 1;
+            }
+            changed = true;
+        }
+    }
+
+    let wk_y = rect.y + pad + 30.0 + 6.0;
+    for (i, label) in ["日", "月", "火", "水", "木", "金", "土"].iter().enumerate() {
+        ui.text(
+            Rect::new(inner_x + i as f32 * col_w, wk_y, col_w, 18.0),
+            label,
+            &TextOpt::new(11.0, 600, theme.muted).align(HAlign::Center).valign(VAlign::Center),
+        );
+    }
+
+    let grid_top = wk_y + 18.0 + 2.0;
+    let row_h = 32.0f32;
+    let (ty, tm, td) = today_parts();
+    let today_str = format!("{:04}-{:02}-{:02}", ty, tm, td);
+    let days = days_in_month(modal.cal_year, modal.cal_month);
+    let first = weekday_sun0(modal.cal_year, modal.cal_month, 1) as usize;
+    for day in 1..=days {
+        let idx = first + (day as usize - 1);
+        let row = idx / 7;
+        let col = idx % 7;
+        if row >= 6 {
+            break;
+        }
+        let cell = Rect::new(
+            inner_x + col as f32 * col_w + 2.0,
+            grid_top + row as f32 * row_h + 1.0,
+            col_w - 4.0,
+            row_h - 2.0,
+        );
+        let date_str = format!("{:04}-{:02}-{:02}", modal.cal_year, modal.cal_month, day);
+        let did = hash_id(id_str("taskmodal.cal.day"), date_str.as_bytes());
+        let resp = ui.interact(cell, did);
+        if resp.hovered {
+            ui.mark_hand(true);
+        }
+        let selected = modal.due_date == date_str;
+        let is_today = date_str == today_str;
+        if selected {
+            ui.round(cell, 8.0, theme.accent);
+        } else if resp.hovered {
+            ui.round(cell, 8.0, theme.surface_hover);
+        } else if is_today {
+            ui.stroke(cell, 8.0, theme.accent, 1.0);
+        }
+        let fg = if selected {
+            Color::rgb(0x18181b)
+        } else if is_today {
+            theme.accent
+        } else {
+            theme.text
+        };
+        let weight = if selected { 700 } else { 400 };
+        ui.text(
+            cell,
+            &day.to_string(),
+            &TextOpt::new(13.0, weight, fg).align(HAlign::Center).valign(VAlign::Center),
+        );
+        if resp.clicked {
+            modal.due_date = date_str;
+            modal.calendar_open = false;
+            changed = true;
+        }
+    }
+
+    let footer_y = grid_top + 6.0 * row_h + 6.0;
+    let today_rect = Rect::new(inner_x, footer_y, 84.0, 30.0);
+    let clear_rect = Rect::new(inner_x + inner_w - 84.0, footer_y, 84.0, 30.0);
+    let small_button = |ui: &mut Ui, r: Rect, id: crate::ui::Id, label: &str, accent: bool| -> bool {
+        let resp = ui.interact(r, id);
+        if resp.hovered {
+            ui.mark_hand(true);
+            ui.round(r, 8.0, theme.surface_hover);
+        }
+        ui.stroke(r, 8.0, if resp.hovered { theme.accent } else { theme.border_strong }, 1.0);
+        ui.text(
+            r,
+            label,
+            &TextOpt::new(12.0, 600, if accent { theme.accent } else { theme.text })
+                .align(HAlign::Center)
+                .valign(VAlign::Center),
+        );
+        resp.clicked
+    };
+    if small_button(ui, today_rect, id_str("taskmodal.cal.today"), "今日", false) {
+        modal.due_date = today_str;
+        modal.cal_year = ty;
+        modal.cal_month = tm;
+        modal.calendar_open = false;
+        changed = true;
+    }
+    if small_button(ui, clear_rect, id_str("taskmodal.cal.clear"), "クリア", true) {
+        modal.due_date.clear();
+        modal.calendar_open = false;
+        changed = true;
+    }
+    changed
+}
+
 fn draw_task_modal(ui: &mut Ui, state: &mut AppState, escape: bool, w: f32, h: f32) {
     let theme = ui.theme.clone();
-    ui.fill(Rect::new(0.0, 0.0, w, h), Color::rgba(0, 0, 0, 168));
+    let Some(mut modal) = state.task_modal.take() else { return };
     let box_w = 420.0f32.min(w - 32.0);
     let box_h = 372.0f32.min(h - 48.0);
     let bx = ((w - box_w) * 0.5).round();
     let by = ((h - box_h) * 0.5).round().max(36.0);
     let box_rect = Rect::new(bx, by, box_w, box_h);
+    let due_rect = Rect::new(bx + 22.0, by + 160.0, 220.0, 38.0);
+    let cal_h = 300.0f32;
+    let cal_rect = Rect::new(
+        bx + 22.0,
+        (due_rect.bottom() + 6.0).min(h - cal_h - 8.0).max(8.0),
+        box_w - 44.0,
+        cal_h,
+    );
+    let cal_open = modal.calendar_open;
+    let mut close = escape && !cal_open;
+    let mut close_cal = escape && cal_open;
     let backdrop = ui.interact(Rect::new(0.0, 0.0, w, h), id_str("modal.task.backdrop"));
-    let mut close = escape;
-    if backdrop.clicked && !box_rect.contains(ui.input.mouse_x, ui.input.mouse_y) {
-        close = true;
+    if backdrop.clicked {
+        if cal_open {
+            if !cal_rect.contains(ui.input.mouse_x, ui.input.mouse_y) {
+                close_cal = true;
+            }
+        } else if !box_rect.contains(ui.input.mouse_x, ui.input.mouse_y) {
+            close = true;
+        }
     }
+    if close {
+        state.task_modal = None;
+        return;
+    }
+    ui.fill(Rect::new(0.0, 0.0, w, h), Color::rgba(0, 0, 0, 168));
     ui.shadow(box_rect, 16.0, 16.0, Color::rgba(0, 0, 0, 100));
     ui.round(box_rect, 19.0, theme.surface_raised);
     ui.stroke(box_rect, 19.0, theme.border_strong, 1.0);
@@ -78,24 +295,79 @@ fn draw_task_modal(ui: &mut Ui, state: &mut AppState, escape: bool, w: f32, h: f
     let mut style = TextInputStyle::dark(&theme);
     style.bg = theme.bg;
     style.font_size = 14.0;
-    let Some(modal) = state.task_modal.as_mut() else { return };
-    let mut y = by + 62.0;
-    ui.text(Rect::new(bx + 22.0, y, box_w - 44.0, 18.0), "タイトル", &TextOpt::new(13.0, 600, theme.muted));
-    y += 22.0;
-    ui.text_input(ui.id("taskmodal.title"), Rect::new(bx + 22.0, y, box_w - 44.0, 38.0), &mut modal.title, "", &style, false);
-    y += 54.0;
-    ui.text(Rect::new(bx + 22.0, y, box_w - 44.0, 18.0), "期限", &TextOpt::new(13.0, 600, theme.muted));
-    y += 22.0;
-    ui.text_input(ui.id("taskmodal.due"), Rect::new(bx + 22.0, y, 170.0, 38.0), &mut modal.due_date, "YYYY-MM-DD", &style, false);
-    y += 54.0;
-    ui.text(Rect::new(bx + 22.0, y, box_w - 44.0, 18.0), "優先度", &TextOpt::new(13.0, 600, theme.muted));
-    y += 22.0;
-    let stars_rect = Rect::new(bx + 22.0, y, box_w - 44.0, 40.0);
+
+    // While the calendar is open the modal controls underneath are drawn but
+    // not interactive; the calendar overlay handles input.
+    let prev_blocked = ui.input_blocked;
+    if cal_open {
+        ui.input_blocked = true;
+        ui.state.focused = None;
+    }
+
+    ui.text(Rect::new(bx + 22.0, by + 62.0, box_w - 44.0, 18.0), "タイトル", &TextOpt::new(13.0, 600, theme.muted));
+    ui.text_input(
+        ui.id("taskmodal.title"),
+        Rect::new(bx + 22.0, by + 84.0, box_w - 44.0, 38.0),
+        &mut modal.title,
+        "",
+        &style,
+        false,
+    );
+    ui.text(Rect::new(bx + 22.0, by + 138.0, box_w - 44.0, 18.0), "期限", &TextOpt::new(13.0, 600, theme.muted));
+    let due_resp = ui.interact(due_rect, id_str("taskmodal.due"));
+    if due_resp.hovered {
+        ui.mark_hand(true);
+    }
+    ui.round(due_rect, 8.0, theme.bg);
+    ui.stroke(
+        due_rect,
+        8.0,
+        if due_resp.hovered || modal.calendar_open { theme.accent } else { theme.border },
+        1.0,
+    );
+    let due_label = format_due_display(&modal.due_date);
+    if due_label.is_empty() {
+        ui.text(
+            Rect::new(due_rect.x + 12.0, due_rect.y, due_rect.w - 44.0, due_rect.h),
+            "期限を選択",
+            &TextOpt::new(14.0, 400, theme.muted).valign(VAlign::Center),
+        );
+    } else {
+        ui.text(
+            Rect::new(due_rect.x + 12.0, due_rect.y, due_rect.w - 44.0, due_rect.h),
+            &due_label,
+            &TextOpt::new(14.0, 500, theme.text).valign(VAlign::Center),
+        );
+    }
+    ui.icon(
+        &mut state.images,
+        "calendar",
+        Rect::new(due_rect.right() - 30.0, due_rect.y + 11.0, 16.0, 16.0),
+        if modal.calendar_open { theme.accent } else { theme.muted },
+    );
+    if due_resp.clicked {
+        modal.calendar_open = true;
+        if let Some((y, m, _)) = parse_ymd(&modal.due_date) {
+            modal.cal_year = y;
+            modal.cal_month = m;
+        } else {
+            let (ty, tm, _) = today_parts();
+            modal.cal_year = ty;
+            modal.cal_month = tm;
+        }
+        ui.state.focused = None;
+    }
+
+    ui.text(Rect::new(bx + 22.0, by + 214.0, box_w - 44.0, 18.0), "優先度", &TextOpt::new(13.0, 600, theme.muted));
+    let stars_rect = Rect::new(bx + 22.0, by + 236.0, box_w - 44.0, 40.0);
     ui.round(stars_rect, 8.0, theme.bg);
     ui.stroke(stars_rect, 8.0, theme.border, 1.0);
     for i in 1..=5i64 {
         let sx = stars_rect.x + 8.0 + (i - 1) as f32 * 34.0;
-        let sr = ui.interact(Rect::new(sx, stars_rect.y + 2.0, 32.0, 36.0), crate::ui::hash_id(id_str("taskmodal.star"), &i.to_le_bytes()));
+        let sr = ui.interact(
+            Rect::new(sx, stars_rect.y + 2.0, 32.0, 36.0),
+            crate::ui::hash_id(id_str("taskmodal.star"), &i.to_le_bytes()),
+        );
         if sr.hovered {
             ui.mark_hand(true);
         }
@@ -114,24 +386,28 @@ fn draw_task_modal(ui: &mut Ui, state: &mut AppState, escape: bool, w: f32, h: f
     if modal_button(ui, clear_rect, "クリア", false, false) {
         modal.priority = 0;
     }
-    y += 54.0;
     if let Some(err) = &modal.error {
-        ui.text(Rect::new(bx + 22.0, y, box_w - 44.0, 18.0), err, &TextOpt::new(12.0, 500, theme.danger));
+        ui.text(Rect::new(bx + 22.0, by + 286.0, box_w - 44.0, 18.0), err, &TextOpt::new(12.0, 500, theme.danger));
     }
     let btn_y = by + box_h - 50.0;
     let cancel = modal_button(ui, Rect::new(bx + box_w - 206.0, btn_y, 84.0, 36.0), "キャンセル", false, false);
     let save = modal_button(ui, Rect::new(bx + box_w - 112.0, btn_y, 90.0, 36.0), "保存", true, false);
-    if close || cancel {
+    ui.input_blocked = prev_blocked;
+
+    if close_cal {
+        modal.calendar_open = false;
+    }
+    if cancel {
         state.task_modal = None;
+        win::invalidate(ui.hwnd);
         return;
     }
     if save {
-        let Some(modal) = state.task_modal.as_ref() else { return };
         let title = modal.title.trim().to_string();
         if title.is_empty() {
-            if let Some(m) = state.task_modal.as_mut() {
-                m.error = Some("タイトルを入力してください。".into());
-            }
+            modal.error = Some("タイトルを入力してください。".into());
+            state.task_modal = Some(modal);
+            win::invalidate(ui.hwnd);
             return;
         }
         let due = modal.due_date.trim().to_string();
@@ -147,13 +423,26 @@ fn draw_task_modal(ui: &mut Ui, state: &mut AppState, escape: bool, w: f32, h: f
                 state.task_modal = None;
                 state.reload_data();
                 win::invalidate(ui.hwnd);
+                return;
             }
             Err(e) => {
-                if let Some(m) = state.task_modal.as_mut() {
-                    m.error = Some(format!("保存に失敗しました: {e}"));
-                }
+                modal.error = Some(format!("保存に失敗しました: {e}"));
+                state.task_modal = Some(modal);
+                win::invalidate(ui.hwnd);
+                return;
             }
         }
+    }
+
+    let mut changed = close_cal;
+    if modal.calendar_open {
+        if draw_task_calendar(ui, state, &mut modal, cal_rect, &theme) {
+            changed = true;
+        }
+    }
+    state.task_modal = Some(modal);
+    if changed {
+        win::invalidate(ui.hwnd);
     }
 }
 
@@ -353,35 +642,79 @@ fn draw_confirm(ui: &mut Ui, state: &mut AppState, escape: bool) {
         let action = state.confirm.take().map(|d| d.action);
         match action {
             Some(ConfirmAction::DeleteClip(id)) => {
-                let _ = crate::db::delete_clip(&state.conn, id);
+                match crate::db::delete_clip(&state.conn, id) {
+                    Ok(()) => {}
+                    Err(e) => state.toast(&format!("削除に失敗しました: {e}")),
+                }
                 state.home.selected.remove(&id);
+                if let Some(pos) = state.pinned.iter().position(|k| k == &format!("clip:{id}")) {
+                    state.pinned.remove(pos);
+                    state.save_ui_state();
+                }
                 state.reload_data();
             }
             Some(ConfirmAction::DeleteNote(id)) => {
-                let _ = crate::db::delete_note(&state.conn, id);
+                match crate::db::delete_note(&state.conn, id) {
+                    Ok(()) => {}
+                    Err(e) => state.toast(&format!("削除に失敗しました: {e}")),
+                }
                 state.notes_selected.remove(&id);
+                if let Some(pos) = state.pinned.iter().position(|k| k == &format!("note:{id}")) {
+                    state.pinned.remove(pos);
+                    state.save_ui_state();
+                }
                 state.reload_data();
             }
             Some(ConfirmAction::BatchDeleteNotes(ids)) => {
+                let mut failed: Option<String> = None;
                 for id in ids {
-                    let _ = crate::db::delete_note(&state.conn, id);
+                    if let Err(e) = crate::db::delete_note(&state.conn, id) {
+                        failed.get_or_insert(e.to_string());
+                    }
                     state.notes_selected.remove(&id);
+                    let key = format!("note:{id}");
+                    state.pinned.retain(|k| k != &key);
+                }
+                state.save_ui_state();
+                if let Some(e) = failed {
+                    state.toast(&format!("削除に失敗しました: {e}"));
                 }
                 state.reload_data();
             }
             Some(ConfirmAction::BatchDeleteProjects(ids)) => {
+                let mut failed: Option<String> = None;
                 for id in ids {
-                    let _ = crate::db::delete_project(&state.conn, id);
+                    if let Err(e) = crate::db::delete_project(&state.conn, id) {
+                        failed.get_or_insert(e.to_string());
+                    }
                     state.projects_selected.remove(&id);
+                    let key = format!("project:{id}");
+                    state.pinned.retain(|k| k != &key);
+                }
+                state.save_ui_state();
+                if let Some(e) = failed {
+                    state.toast(&format!("削除に失敗しました: {e}"));
                 }
                 state.reload_data();
             }
             Some(ConfirmAction::DeleteTask(id)) => {
-                let _ = crate::db::delete_task(&state.conn, id);
+                match crate::db::delete_task(&state.conn, id) {
+                    Ok(()) => {}
+                    Err(e) => state.toast(&format!("削除に失敗しました: {e}")),
+                }
                 state.reload_data();
             }
             Some(ConfirmAction::DeleteProject(id)) => {
-                let _ = crate::db::delete_project(&state.conn, id);
+                match crate::db::delete_project(&state.conn, id) {
+                    Ok(()) => {
+                        state.toast("プロジェクトを削除しました");
+                    }
+                    Err(e) => state.toast(&format!("削除に失敗しました: {e}")),
+                }
+                if let Some(pos) = state.pinned.iter().position(|k| k == &format!("project:{id}")) {
+                    state.pinned.remove(pos);
+                    state.save_ui_state();
+                }
                 if matches!(state.nav, crate::app::Page::ProjectDetail(pid) if pid == id) {
                     state.navigate(crate::app::Page::Projects);
                 }
@@ -401,7 +734,7 @@ fn draw_confirm(ui: &mut Ui, state: &mut AppState, escape: bool) {
                 state.reload_data();
             }
             Some(ConfirmAction::DeletePinnedKey(key)) => {
-                state.pinned.remove(&key);
+                state.unpin_key(&key);
                 state.save_ui_state();
             }
             Some(ConfirmAction::DeletePlugin(id)) => {

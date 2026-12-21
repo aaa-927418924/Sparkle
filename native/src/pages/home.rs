@@ -827,8 +827,10 @@ pub fn draw(ui: &mut Ui, state: &mut AppState) {
                 }
             }
             HomeAction::TogglePin(key) => {
-                if !state.pinned.remove(&key) {
-                    state.pinned.insert(key);
+                if let Some(pos) = state.pinned.iter().position(|k| k == &key) {
+                    state.pinned.remove(pos);
+                } else {
+                    state.pinned.push(key);
                 }
                 state.save_ui_state();
                 need_repaint = true;

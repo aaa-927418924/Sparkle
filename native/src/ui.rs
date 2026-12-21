@@ -380,6 +380,9 @@ impl Ui {
     pub fn round(&mut self, rect: Rect, radius: f32, color: Color) {
         self.renderer.fill_round_rect(rect, radius, color);
     }
+    pub fn round_corners(&mut self, rect: Rect, radii: [f32; 4], color: Color) {
+        self.renderer.fill_round_rect_corners(rect, radii, color);
+    }
     pub fn stroke(&mut self, rect: Rect, radius: f32, color: Color, width: f32) {
         self.renderer.stroke_rect(rect, radius, color, width);
     }

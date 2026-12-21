@@ -153,6 +153,14 @@ impl ImageStore {
         self.entries.insert(key.to_string(), DecodedImage { w, h, bgra, last_used: self.frame });
     }
 
+    /// Insert a decoded premultiplied-RGBA image under the exact key an
+    /// `ImageRequest` would produce so the next draw reuses it synchronously.
+    pub fn insert_image(&mut self, key: String, w: u32, h: u32, rgba_premult: Vec<u8>) {
+        self.loading.remove(&key);
+        self.failed.remove(&key);
+        self.entries.insert(key, DecodedImage { w, h, bgra: rgba_premult, last_used: self.frame });
+    }
+
     pub fn request(&mut self, req: ImageRequest) -> String {
         let key = req.key();
         if self.entries.contains_key(&key) || self.loading.contains(&key) || self.failed.contains(&key) {

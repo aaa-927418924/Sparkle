@@ -514,14 +514,13 @@ pub fn draw(ui: &mut Ui, state: &mut AppState) {
             }
             NoteAction::EditTask(id) => {
                 if let Some(t) = state.data.tasks.iter().find(|t| t.id == id) {
-                    state.task_modal = Some(TaskModal {
-                        task_id: Some(t.id),
-                        project_id: None,
-                        title: t.title.clone(),
-                        due_date: t.due_date.clone().unwrap_or_default(),
-                        priority: t.priority.unwrap_or(0),
-                        error: None,
-                    });
+                    state.task_modal = Some(TaskModal::new(
+                        Some(t.id),
+                        None,
+                        t.title.clone(),
+                        t.due_date.clone().unwrap_or_default(),
+                        t.priority.unwrap_or(0),
+                    ));
                 }
             }
             NoteAction::DeleteTask(id) => {
@@ -533,8 +532,10 @@ pub fn draw(ui: &mut Ui, state: &mut AppState) {
                 });
             }
             NoteAction::TogglePin(key) => {
-                if !state.pinned.remove(&key) {
-                    state.pinned.insert(key);
+                if let Some(pos) = state.pinned.iter().position(|k| k == &key) {
+                    state.pinned.remove(pos);
+                } else {
+                    state.pinned.push(key);
                 }
                 state.save_ui_state();
                 need_repaint = true;

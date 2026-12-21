@@ -24,19 +24,7 @@ pub fn draw(ui: &mut Ui, state: &mut AppState) {
     let inner_x = card_x + pad;
     let inner_w = card_w - pad * 2.0;
 
-    // Share button
-    let share_rect = Rect::new(card_x + card_w - 18.0 - 36.0, card_y + 18.0, 36.0, 36.0);
-    let share_id = id_str("profile.share");
-    let sr = ui.interact(share_rect, share_id);
-    if sr.hovered {
-        ui.mark_hand(true);
-        ui.round(share_rect, 10.0, theme.surface_hover);
-    }
-    ui.stroke(share_rect, 10.0, theme.border, 1.0);
-    ui.icon(&mut state.images, "share", Rect::new(share_rect.x + 9.0, share_rect.y + 9.0, 18.0, 18.0), theme.text);
-    if sr.clicked {
-        state.toast("共有画像の書き出しは準備中です");
-    }
+    // Share button removed.
 
     // Avatar
     let avatar_d = 96.0f32;

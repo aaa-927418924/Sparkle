@@ -131,7 +131,7 @@ fn draw_select_overlay(ui: &mut Ui, state: &mut AppState, overlay: OverlaySelect
         state.settings_open_select = None;
         if overlay.key == "appearance_theme" {
             if val == "custom" && !state.setting("custom_wallpaper", "").is_empty() {
-                let _ = prepare_custom_wallpaper(state);
+                let _ = prepare_custom_wallpaper(state, Some((ui.width, ui.height, ui.scale)));
             }
             ui.theme = crate::plugins::resolve_theme(&state.data.settings, &state.disabled_plugins);
         }
@@ -180,9 +180,128 @@ fn primary_button(ui: &mut Ui, id: crate::ui::Id, rect: Rect, label: &str, theme
     r.clicked
 }
 
-/// Render a cropped/blurred copy of the custom wallpaper into uploads and
-/// remember its filename in settings.
-fn prepare_custom_wallpaper(state: &mut AppState) -> Result<(), String> {
+/// Box widths whose 3-pass running average approximates a Gaussian of `sigma`.
+fn boxes_for_gauss(sigma: f32, n: usize) -> Vec<u32> {
+    let n_f = n as f32;
+    let w_ideal = (12.0 * sigma * sigma / n_f + 1.0).sqrt().floor() as i32;
+    let mut wl = if w_ideal % 2 == 0 { w_ideal - 1 } else { w_ideal };
+    if wl < 1 {
+        wl = 1;
+    }
+    let wu = wl + 2;
+    let m_ideal = (12.0 * sigma * sigma
+        - (n as f32) * (wl * wl) as f32
+        - 4.0 * (n as f32) * (wl as f32)
+        - 3.0 * n_f)
+        / (-4.0 * (wl as f32) - 4.0);
+    let m = m_ideal.round().clamp(0.0, n_f) as usize;
+    (0..n).map(|i| if i < m { wl as u32 } else { wu as u32 }).collect()
+}
+
+fn box_blur_h(src: &[u8], dst: &mut [u8], w: usize, h: usize, radius: usize) {
+    if radius == 0 {
+        dst.copy_from_slice(src);
+        return;
+    }
+    let win = (radius * 2 + 1) as u64;
+    let mult = ((1u64 << 20) + win / 2) / win;
+    for y in 0..h {
+        let row = y * w * 4;
+        let mut sums = [0u32; 4];
+        for k in 0..win as usize {
+            let x = if k >= radius { (k - radius).min(w - 1) } else { 0 };
+            let i = row + x * 4;
+            sums[0] += src[i] as u32;
+            sums[1] += src[i + 1] as u32;
+            sums[2] += src[i + 2] as u32;
+            sums[3] += src[i + 3] as u32;
+        }
+        for x in 0..w {
+            let o = row + x * 4;
+            for c in 0..4 {
+                dst[o + c] = ((((sums[c] as u64 * mult) + (1u64 << 19)) >> 20).min(255)) as u8;
+            }
+            let xo = if x >= radius { x - radius } else { 0 };
+            let xi = (x + radius + 1).min(w - 1);
+            let io = row + xo * 4;
+            let ii = row + xi * 4;
+            sums[0] = sums[0] - src[io] as u32 + src[ii] as u32;
+            sums[1] = sums[1] - src[io + 1] as u32 + src[ii + 1] as u32;
+            sums[2] = sums[2] - src[io + 2] as u32 + src[ii + 2] as u32;
+            sums[3] = sums[3] - src[io + 3] as u32 + src[ii + 3] as u32;
+        }
+    }
+}
+
+fn box_blur_v(src: &[u8], dst: &mut [u8], w: usize, h: usize, radius: usize) {
+    if radius == 0 {
+        dst.copy_from_slice(src);
+        return;
+    }
+    let win = (radius * 2 + 1) as u64;
+    let mult = ((1u64 << 20) + win / 2) / win;
+    let stride = w * 4;
+    let mut sums = vec![0u32; stride];
+    for k in 0..win as usize {
+        let y = if k >= radius { (k - radius).min(h - 1) } else { 0 };
+        let row = &src[y * stride..(y + 1) * stride];
+        for i in 0..stride {
+            sums[i] += row[i] as u32;
+        }
+    }
+    for y in 0..h {
+        let out_row = y * stride;
+        for i in 0..stride {
+            dst[out_row + i] = ((((sums[i] as u64 * mult) + (1u64 << 19)) >> 20).min(255)) as u8;
+        }
+        let yo = if y >= radius { y - radius } else { 0 };
+        let yi = (y + radius + 1).min(h - 1);
+        let ro = &src[yo * stride..(yo + 1) * stride];
+        let ri = &src[yi * stride..(yi + 1) * stride];
+        for i in 0..stride {
+            sums[i] = sums[i] - ro[i] as u32 + ri[i] as u32;
+        }
+    }
+}
+
+/// Full-resolution separable Gaussian approximation (3 box passes). Keeps the
+/// image sharp at its native resolution instead of blurring a downscaled copy.
+fn blur_rgba_gaussian(src: &[u8], w: usize, h: usize, sigma: f32) -> Vec<u8> {
+    let mut cur = src.to_vec();
+    if sigma <= 0.05 {
+        return cur;
+    }
+    let mut tmp = vec![0u8; src.len()];
+    for bw in boxes_for_gauss(sigma, 3) {
+        let radius = bw.saturating_sub(1) as usize / 2;
+        if radius == 0 {
+            continue;
+        }
+        box_blur_h(&cur, &mut tmp, w, h, radius);
+        box_blur_v(&tmp, &mut cur, w, h, radius);
+    }
+    cur
+}
+
+fn cleanup_wallpaper_renders(uploads: &std::path::Path, keep: Option<&str>) {
+    if let Ok(entries) = std::fs::read_dir(uploads) {
+        for e in entries.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            if name.starts_with("custom-wallpaper-render-") && keep != Some(name.as_str()) {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
+}
+
+/// Render a full-resolution Gaussian-blurred copy of the custom wallpaper,
+/// cache it as a fast BMP and insert it into the image cache for immediate
+/// display. `target_px` is `(logical width, logical height, dpi scale)` of the
+/// window; when omitted the default 1494x781 render size is used.
+/// Render the full-resolution Gaussian-blurred wallpaper cache and insert it
+/// into the image cache for immediate use. Also called at startup to replace
+/// legacy downscaled `.png` renders.
+pub fn prepare_custom_wallpaper(state: &mut AppState, target_px: Option<(f32, f32, f32)>) -> Result<(), String> {
     let Some(name) = state.data.settings.get("custom_wallpaper").cloned().filter(|s| !s.is_empty()) else {
         return Ok(());
     };
@@ -196,34 +315,112 @@ fn prepare_custom_wallpaper(state: &mut AppState) -> Result<(), String> {
         .parse::<u32>()
         .unwrap_or(8)
         .min(24);
-    let img = image::open(&src).map_err(|e| format!("画像を読み込めません: {e}"))?.to_rgba8();
-    let (sw, sh) = img.dimensions();
-    let (tw, th) = (1494u32, 781u32);
-    let src_aspect = sw as f32 / sh.max(1) as f32;
-    let dst_aspect = tw as f32 / th as f32;
-    let cropped = if src_aspect > dst_aspect {
-        let cw = ((sh as f32) * dst_aspect).round().max(1.0) as u32;
-        image::imageops::crop_imm(&img, (sw.saturating_sub(cw)) / 2, 0, cw.min(sw), sh).to_image()
-    } else {
-        let ch = ((sw as f32) / dst_aspect).round().max(1.0) as u32;
-        image::imageops::crop_imm(&img, 0, (sh.saturating_sub(ch)) / 2, sw, ch.min(sh)).to_image()
+    let (tw, th) = match target_px {
+        Some((w, h, scale)) => (
+            ((w * scale).round().max(1.0) as u32).clamp(64, 3840),
+            ((h * scale).round().max(1.0) as u32).clamp(64, 2160),
+        ),
+        None => (1494, 781),
     };
-    let rendered = if blur == 0 {
-        image::imageops::resize(&cropped, tw, th, image::imageops::FilterType::Triangle)
-    } else {
-        let f = 1 + blur;
-        let small = image::imageops::resize(&cropped, (tw / f).max(4), (th / f).max(4), image::imageops::FilterType::Triangle);
-        let mid = image::imageops::resize(&small, (tw / 2).max(8), (th / 2).max(8), image::imageops::FilterType::Triangle);
-        image::imageops::resize(&mid, tw, th, image::imageops::FilterType::Triangle)
-    };
-    let bytes = crate::paths::sha256_hex(&std::fs::read(&src).unwrap_or_default());
-    let out_name = format!("custom-wallpaper-render-{}-{}.png", blur, &bytes[..10]);
+    let bytes = std::fs::read(&src).map_err(|e| format!("画像を読み込めません: {e}"))?;
+    let hash = crate::paths::sha256_hex(&bytes);
+    let hash10 = &hash[..10];
+    let out_name = format!("custom-wallpaper-render-{blur}-{hash10}-{tw}x{th}.bmp");
     let out_path = uploads.join(&out_name);
-    let _ = std::fs::create_dir_all(&uploads);
-    rendered.save(&out_path).map_err(|e| format!("背景画像を保存できません: {e}"))?;
-    let _ = crate::db::set_setting(&state.conn, "custom_wallpaper_render", &out_name);
-    state.data.settings.insert("custom_wallpaper_render".into(), out_name);
+    let cache_key = format!("{name}:{hash10}:{tw}x{th}");
+
+    let base_ok = state
+        .wallpaper_base
+        .as_ref()
+        .map(|(k, w, h, _)| k == &cache_key && *w == tw && *h == th)
+        .unwrap_or(false);
+    if !base_ok {
+        let img = image::load_from_memory(&bytes)
+            .map_err(|e| format!("画像を読み込めません: {e}"))?
+            .to_rgba8();
+        let (sw, sh) = img.dimensions();
+        let src_aspect = sw as f32 / sh.max(1) as f32;
+        let dst_aspect = tw as f32 / th as f32;
+        let cropped = if src_aspect > dst_aspect {
+            let cw = ((sh as f32) * dst_aspect).round().max(1.0) as u32;
+            image::imageops::crop_imm(&img, (sw.saturating_sub(cw)) / 2, 0, cw.min(sw), sh).to_image()
+        } else {
+            let ch = ((sw as f32) / dst_aspect).round().max(1.0) as u32;
+            image::imageops::crop_imm(&img, 0, (sh.saturating_sub(ch)) / 2, sw, ch.min(sh)).to_image()
+        };
+        let resized = if cropped.width() == tw && cropped.height() == th {
+            cropped
+        } else {
+            image::imageops::resize(&cropped, tw, th, image::imageops::FilterType::Triangle)
+        };
+        state.wallpaper_base = Some((cache_key.clone(), tw, th, resized.into_raw()));
+    }
+
+    let req = crate::images::ImageRequest {
+        source: crate::images::ImageSource::File(out_path.clone()),
+        target_w: tw,
+        target_h: th,
+        radius: 0,
+        round: crate::images::RoundMode::None,
+    };
+    let key = req.key();
+    let need_render = !(out_path.is_file() && state.images.get(&key).is_some());
+    if need_render {
+        let base = state
+            .wallpaper_base
+            .as_ref()
+            .map(|(_, _, _, v)| v.clone())
+            .unwrap_or_default();
+        let expect = (tw as usize) * (th as usize) * 4;
+        if base.len() != expect {
+            return Err("背景画像を準備できません".into());
+        }
+        let blurred = if blur == 0 {
+            base
+        } else {
+            blur_rgba_gaussian(&base, tw as usize, th as usize, blur as f32)
+        };
+        // Flatten transparency over the legacy #24273a backdrop and store an
+        // opaque 24-bit BMP plus premultiplied RGBA pixels for instant display.
+        let n = tw as usize * th as usize;
+        let mut rgba = vec![0u8; n * 4];
+        let mut rgb = vec![0u8; n * 3];
+        for i in 0..n {
+            let a = blurred[i * 4 + 3] as u32;
+            let inv = 255 - a;
+            let r = ((blurred[i * 4] as u32 * a + 0x24 * inv) / 255) as u8;
+            let g = ((blurred[i * 4 + 1] as u32 * a + 0x27 * inv) / 255) as u8;
+            let b = ((blurred[i * 4 + 2] as u32 * a + 0x3a * inv) / 255) as u8;
+            rgba[i * 4] = r;
+            rgba[i * 4 + 1] = g;
+            rgba[i * 4 + 2] = b;
+            rgba[i * 4 + 3] = 255;
+            rgb[i * 3] = r;
+            rgb[i * 3 + 1] = g;
+            rgb[i * 3 + 2] = b;
+        }
+        if let Some(rgb_img) = image::RgbImage::from_raw(tw, th, rgb) {
+            let _ = std::fs::create_dir_all(&uploads);
+            rgb_img.save(&out_path).map_err(|e| format!("背景画像を保存できません: {e}"))?;
+        }
+        state.images.insert_image(key, tw, th, rgba);
+    }
+
+    let old_render = state.data.settings.get("custom_wallpaper_render").cloned().unwrap_or_default();
+    if old_render != out_name {
+        let _ = crate::db::set_setting(&state.conn, "custom_wallpaper_render", &out_name);
+        state.data.settings.insert("custom_wallpaper_render".into(), out_name.clone());
+    }
+    cleanup_wallpaper_renders(&uploads, Some(&out_name));
     Ok(())
+}
+
+fn clear_wallpaper_render(state: &mut AppState) {
+    let uploads = crate::paths::uploads_dir();
+    cleanup_wallpaper_renders(&uploads, None);
+    state.wallpaper_base = None;
+    let _ = crate::db::set_setting(&state.conn, "custom_wallpaper_render", "");
+    state.data.settings.insert("custom_wallpaper_render".into(), String::new());
 }
 
 /// Range slider bound to a settings key; persists on release.
@@ -551,8 +748,11 @@ pub fn draw(ui: &mut Ui, state: &mut AppState) {
                                     let _ = crate::db::set_setting(&state.conn, "custom_wallpaper", &name);
                                     let _ = crate::db::set_setting(&state.conn, "appearance_theme", "custom");
                                     let _ = crate::db::set_setting(&state.conn, "custom_wallpaper_render", "");
-                                    state.reload_data();
-                                    match prepare_custom_wallpaper(state) {
+                                    state.data.settings.insert("custom_wallpaper".into(), name);
+                                    state.data.settings.insert("appearance_theme".into(), "custom".into());
+                                    state.data.settings.insert("custom_wallpaper_render".into(), String::new());
+                                    state.wallpaper_base = None;
+                                    match prepare_custom_wallpaper(state, Some((ui.width, ui.height, ui.scale))) {
                                         Ok(()) => state.toast("背景画像を保存しました"),
                                         Err(e) => state.toast(&format!("背景画像を保存できませんでした: {e}")),
                                     }
@@ -570,9 +770,10 @@ pub fn draw(ui: &mut Ui, state: &mut AppState) {
                     && ghost_button(ui, id_str("settings.theme.wallpaper_remove"), Rect::new(ix + 360.0, y - 8.0, 150.0, 36.0), "背景画像を削除", &theme, true)
                 {
                     let _ = crate::db::set_setting(&state.conn, "custom_wallpaper", "");
-                    let _ = crate::db::set_setting(&state.conn, "custom_wallpaper_render", "");
+                    state.data.settings.insert("custom_wallpaper".into(), String::new());
                     let _ = crate::db::set_setting(&state.conn, "appearance_theme", "catppuccin");
-                    state.reload_data();
+                    state.data.settings.insert("appearance_theme".into(), "catppuccin".into());
+                    clear_wallpaper_render(state);
                     ui.theme = crate::plugins::resolve_theme(&state.data.settings, &state.disabled_plugins);
                     state.toast("背景画像を削除しました");
                     need_repaint = true;
@@ -581,11 +782,15 @@ pub fn draw(ui: &mut Ui, state: &mut AppState) {
 
                 ui.text(Rect::new(ix, y + 2.0, 200.0, 22.0), "背景画像のぼかし", &TextOpt::new(14.0, 400, theme.text));
                 let (c1, persist1) = slider_control(ui, state, "custom_wallpaper_blur", ix + 200.0, y, 240.0, 0.0, 24.0, 8.0, " px", &theme);
+                if persist1 {
+                    let _ = crate::db::set_setting(&state.conn, "custom_wallpaper_blur", &state.setting("custom_wallpaper_blur", "8"));
+                }
                 if c1 || persist1 {
-                    if persist1 {
-                        let _ = crate::db::set_setting(&state.conn, "custom_wallpaper_blur", &state.setting("custom_wallpaper_blur", "8"));
-                        if let Err(e) = prepare_custom_wallpaper(state) {
-                            state.toast(&format!("背景画像を更新できませんでした: {e}"));
+                    if has_wallpaper {
+                        if let Err(e) = prepare_custom_wallpaper(state, Some((ui.width, ui.height, ui.scale))) {
+                            if persist1 {
+                                state.toast(&format!("背景画像を更新できませんでした: {e}"));
+                            }
                         }
                     }
                     need_repaint = true;
@@ -694,17 +899,8 @@ pub fn draw(ui: &mut Ui, state: &mut AppState) {
                 }
                 need_repaint = true;
             }
-            if ghost_button(ui, id_str("settings.maint.tags"), Rect::new(ix + 202.0, y, 190.0, 38.0), "未使用タグを削除", &theme, false) {
-                match crate::db::delete_unused_tags(&state.conn) {
-                    Ok(n) => {
-                        state.reload_data();
-                        state.toast(&format!("未使用タグを{n}件削除しました"));
-                    }
-                    Err(e) => state.toast(&format!("削除に失敗しました: {e}")),
-                }
-                need_repaint = true;
-            }
-            if ghost_button(ui, id_str("settings.maint.vacuum"), Rect::new(ix + 404.0, y, 170.0, 38.0), "DBを最適化 (VACUUM)", &theme, false) {
+            // Unused tags are pruned automatically whenever clips/tags change.
+            if ghost_button(ui, id_str("settings.maint.vacuum"), Rect::new(ix + 202.0, y, 170.0, 38.0), "DBを最適化 (VACUUM)", &theme, false) {
                 match crate::db::vacuum_db(&state.conn) {
                     Ok(()) => state.toast("データベースを最適化しました"),
                     Err(e) => state.toast(&format!("最適化に失敗しました: {e}")),

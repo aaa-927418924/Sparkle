@@ -37,15 +37,18 @@ fn cursor_at_mouse(
     scroll_y: f32,
     mx: f32,
     my: f32,
+    base: Color,
 ) -> usize {
     let rel_y = my - TITLEBAR_H + scroll_y - PAD_TOP;
     let line_i = ((rel_y / LINE_H).floor().max(0.0) as usize).min(lines.len().saturating_sub(1));
     let (s, e) = lines[line_i];
+    let line_text = &body[s..e];
+    let segs = line_segments(line_text, base);
     let rel_x = mx - (text_x - scroll_x);
     let mut best = s;
     let mut best_d = f32::INFINITY;
-    for (off, _) in body[s..e].char_indices().chain(std::iter::once((e - s, ' '))) {
-        let w = measure_mono(ui, &body[s..s + off], FONT_SIZE, 400);
+    for (off, _) in line_text.char_indices().chain(std::iter::once((line_text.len(), ' '))) {
+        let w = segs_prefix_width(ui, &segs, off);
         let d = (w - rel_x).abs();
         if d < best_d {
             best_d = d;
@@ -53,6 +56,50 @@ fn cursor_at_mouse(
         }
     }
     best
+}
+
+/// Width of `line[..upto]` using the same per-segment weights that are drawn.
+/// Markdown markers/headings/bold segments are heavier than plain text, so a
+/// flat 400-weight measurement drifts away from the rendered glyphs.
+fn segs_prefix_width(ui: &mut Ui, segs: &[Seg], upto: usize) -> f32 {
+    let mut x = 0.0;
+    let mut pos = 0usize;
+    for seg in segs {
+        if pos >= upto {
+            break;
+        }
+        let end = pos + seg.text.len();
+        if end <= upto {
+            x += measure_mono(ui, &seg.text, FONT_SIZE, seg.weight);
+        } else {
+            let mut cut = upto - pos;
+            while cut > 0 && !seg.text.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            x += measure_mono(ui, &seg.text[..cut], FONT_SIZE, seg.weight);
+            break;
+        }
+        pos = end;
+    }
+    x
+}
+
+fn line_prefix_width(ui: &mut Ui, line: &str, upto: usize, base: Color) -> f32 {
+    let segs = line_segments(line, base);
+    segs_prefix_width(ui, &segs, upto.min(line.len()))
+}
+
+fn line_weight_at(line: &str, offset: usize, base: Color) -> u32 {
+    let mut pos = 0usize;
+    let mut last = 400;
+    for seg in line_segments(line, base) {
+        last = seg.weight;
+        if offset < pos + seg.text.len() {
+            return seg.weight;
+        }
+        pos += seg.text.len();
+    }
+    last
 }
 
 fn prev_boundary(text: &str, cursor: usize) -> usize {
@@ -300,11 +347,13 @@ pub fn draw(ui: &mut Ui, state: &mut AppState, _id: Option<i64>) {
     let canvas_w = (ui_w - canvas_x).max(80.0);
     let text_x = canvas_x + PAD_X;
     let text_w = (canvas_w - PAD_X * 2.0).max(40.0);
+    let base_color = theme.text;
     let content_h = PAD_TOP * 2.0 + lines.len() as f32 * LINE_H;
-    // Widest line for horizontal scroll.
+    // Widest line for horizontal scroll (same segment weights as rendering).
     let mut max_line_w = 0.0f32;
     for &(s, e) in &lines {
-        let w = measure_mono(ui, &body[s..e], FONT_SIZE, 400);
+        let segs = line_segments(&body[s..e], base_color);
+        let w = segs_prefix_width(ui, &segs, body[s..e].len());
         if w > max_line_w {
             max_line_w = w;
         }
@@ -340,6 +389,7 @@ pub fn draw(ui: &mut Ui, state: &mut AppState, _id: Option<i64>) {
             state.note_editor.scroll,
             ui.input.mouse_x,
             ui.input.mouse_y,
+            base_color,
         );
         state.note_editor.cursor = pos;
         if !ui.input.shift() {
@@ -356,6 +406,7 @@ pub fn draw(ui: &mut Ui, state: &mut AppState, _id: Option<i64>) {
             state.note_editor.scroll,
             ui.input.mouse_x,
             ui.input.mouse_y,
+            base_color,
         );
         state.note_editor.cursor = pos;
     } else if !ui.input.left_down {
@@ -556,8 +607,10 @@ pub fn draw(ui: &mut Ui, state: &mut AppState, _id: Option<i64>) {
                     continue;
                 }
                 let y = TITLEBAR_H + PAD_TOP + i as f32 * LINE_H - scroll_y;
-                let x1 = text_x - scroll_x + measure_mono(ui, &body[s..a], FONT_SIZE, 400);
-                let mut x2 = text_x - scroll_x + measure_mono(ui, &body[s..b], FONT_SIZE, 400);
+                let line_text = &body[s..e];
+                let segs = line_segments(line_text, base_color);
+                let x1 = text_x - scroll_x + segs_prefix_width(ui, &segs, a - s);
+                let mut x2 = text_x - scroll_x + segs_prefix_width(ui, &segs, b - s);
                 if sel_end > e && b == e {
                     x2 += ch_w;
                 }
@@ -575,7 +628,6 @@ pub fn draw(ui: &mut Ui, state: &mut AppState, _id: Option<i64>) {
             &TextOpt::new(FONT_SIZE, 400, theme.muted).mono(true),
         );
     }
-    let base_color = theme.text;
     for i in first_line..last_line {
         let (s, e) = lines[i];
         let line_text = &body[s..e];
@@ -603,18 +655,21 @@ pub fn draw(ui: &mut Ui, state: &mut AppState, _id: Option<i64>) {
     if focused {
         let lb = &lines;
         let (li, _col) = cursor_line_col(lb, cursor);
-        let (s, _) = lb[li];
-        let prefix_w = measure_mono(ui, &body[s..cursor], FONT_SIZE, 400);
+        let (s, e) = lb[li];
+        let line_text = &body[s..e];
+        let in_line = cursor.saturating_sub(s).min(line_text.len());
+        let prefix_w = line_prefix_width(ui, line_text, in_line, base_color);
+        let caret_weight = line_weight_at(line_text, in_line, base_color);
         let cx = text_x - scroll_x + prefix_w;
         let cy = TITLEBAR_H + PAD_TOP + li as f32 * LINE_H - scroll_y;
         let comp = ui.input.ime_composition.clone();
         if let Some(comp) = &comp {
             if !comp.is_empty() {
-                let cw = measure_mono(ui, comp, FONT_SIZE, 400);
+                let cw = measure_mono(ui, comp, FONT_SIZE, caret_weight);
                 ui.text(
                     Rect::new(cx, cy, cw + 4.0, LINE_H),
                     comp,
-                    &TextOpt::new(FONT_SIZE, 400, theme.text).mono(true),
+                    &TextOpt::new(FONT_SIZE, caret_weight, theme.text).mono(true),
                 );
                 ui.line(cx, cy + 20.0, cx + cw, cy + 20.0, theme.text, 1.5);
             }

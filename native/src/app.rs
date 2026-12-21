@@ -120,6 +120,37 @@ pub struct TaskModal {
     pub due_date: String,
     pub priority: i64,
     pub error: Option<String>,
+    pub calendar_open: bool,
+    pub cal_year: i32,
+    pub cal_month: u32,
+}
+
+fn parse_year_month(s: &str) -> Option<(i32, u32)> {
+    let mut it = s.trim().split('-');
+    let y: i32 = it.next()?.parse().ok()?;
+    let m: u32 = it.next()?.parse().ok()?;
+    if (1..=12).contains(&m) {
+        Some((y, m))
+    } else {
+        None
+    }
+}
+
+impl TaskModal {
+    pub fn new(task_id: Option<i64>, project_id: Option<i64>, title: String, due_date: String, priority: i64) -> Self {
+        let (cal_year, cal_month) = parse_year_month(&due_date).unwrap_or_else(crate::pages::today_year_month);
+        Self {
+            task_id,
+            project_id,
+            title,
+            due_date,
+            priority,
+            error: None,
+            calendar_open: false,
+            cal_year,
+            cal_month,
+        }
+    }
 }
 
 pub struct ClipPickerModal {
@@ -176,7 +207,7 @@ pub struct AppState {
     pub dark: bool,
     pub maximized: bool,
     pub home: HomeState,
-    pub pinned: HashSet<String>,
+    pub pinned: Vec<String>,
     pub confirm: Option<ConfirmDialog>,
     pub edit_clip: Option<EditClipModal>,
     pub task_modal: Option<TaskModal>,
@@ -206,6 +237,9 @@ pub struct AppState {
     pub startup_ms: Option<f64>,
     pub focus_once: bool,
     pub frames: u64,
+    /// Decoded, cropped, straight-RGBA wallpaper base cached for fast blur
+    /// re-renders while the blur slider is dragged: (source key, w, h, rgba).
+    pub wallpaper_base: Option<(String, u32, u32, Vec<u8>)>,
 }
 
 impl AppState {
@@ -217,13 +251,25 @@ impl AppState {
     }
 
     pub fn is_pinned(&self, kind: &str, id: i64) -> bool {
-        self.pinned.contains(&format!("{kind}:{id}"))
+        let key = format!("{kind}:{id}");
+        self.pinned.iter().any(|k| k == &key)
     }
 
     pub fn toggle_pin(&mut self, kind: &str, id: i64) {
         let key = format!("{kind}:{id}");
-        if !self.pinned.remove(&key) {
-            self.pinned.insert(key);
+        if let Some(pos) = self.pinned.iter().position(|k| k == &key) {
+            self.pinned.remove(pos);
+        } else {
+            self.pinned.push(key);
+        }
+    }
+
+    pub fn unpin_key(&mut self, key: &str) -> bool {
+        if let Some(pos) = self.pinned.iter().position(|k| k == key) {
+            self.pinned.remove(pos);
+            true
+        } else {
+            false
         }
     }
 
@@ -307,7 +353,7 @@ impl AppState {
 
     pub fn save_ui_state(&self) {
         let val = serde_json::json!({
-            "pinned": self.pinned.iter().cloned().collect::<Vec<_>>(),
+            "pinned": self.pinned,
             "sidebar_collapsed": self.sidebar_collapsed,
             "disabled_plugins": self.disabled_plugins.iter().cloned().collect::<Vec<_>>(),
         });
@@ -468,9 +514,10 @@ pub fn run_app() -> Result<(), String> {
         db::init_db(&conn).map_err(|e| format!("DB init failed: {e}"))?;
         mark("db_init", &mut stage_log);
         let _ = db::reset_legacy_remote_access_once(&conn);
+        let _ = db::delete_unused_tags(&conn);
         let data = db::load_all(&conn).map_err(|e| format!("DB load failed: {e}"))?;
         mark("db_load", &mut stage_log);
-        let mut pinned = HashSet::new();
+        let mut pinned: Vec<String> = Vec::new();
         let mut disabled_plugins = HashSet::new();
         let mut collapsed_saved = false;
         // Native state file stores UI-only state that used to live in localStorage.
@@ -479,7 +526,9 @@ pub fn run_app() -> Result<(), String> {
                 if let Some(arr) = v.get("pinned").and_then(|p| p.as_array()) {
                     for item in arr {
                         if let Some(s) = item.as_str() {
-                            pinned.insert(s.to_string());
+                            if !pinned.iter().any(|k| k == s) {
+                                pinned.push(s.to_string());
+                            }
                         }
                     }
                 }
@@ -493,7 +542,7 @@ pub fn run_app() -> Result<(), String> {
                 collapsed_saved = v.get("sidebar_collapsed").and_then(|c| c.as_bool()).unwrap_or(false);
             }
         }
-        let theme = crate::plugins::resolve_theme(&data.settings, &disabled_plugins);
+        let mut theme = crate::plugins::resolve_theme(&data.settings, &disabled_plugins);
         // Show the window immediately with its dark backing brush; the content is
         // painted after font loading + DB read complete (font loads in parallel).
         let _ = ShowWindow(hwnd, SW_SHOW);
@@ -509,7 +558,7 @@ pub fn run_app() -> Result<(), String> {
         );
         mark("ui_new", &mut stage_log);
         ui.theme = theme.clone();
-        let state = AppState {
+        let mut state = AppState {
             conn,
             data,
             images,
@@ -567,7 +616,21 @@ pub fn run_app() -> Result<(), String> {
             startup_ms: None,
             focus_once: true,
             frames: 0,
+            wallpaper_base: None,
         };
+        // One-time upgrade of legacy downscaled PNG wallpaper renders to the
+        // new full-resolution Gaussian-blurred BMP pipeline.
+        if state.setting("appearance_theme", "catppuccin") == "custom"
+            && !state.setting("custom_wallpaper", "").is_empty()
+            && !state.setting("custom_wallpaper_render", "").ends_with(".bmp")
+        {
+            let _ = crate::pages::settings::prepare_custom_wallpaper(
+                &mut state,
+                Some((client_w as f32 / scale, client_h as f32 / scale, scale)),
+            );
+            theme = crate::plugins::resolve_theme(&state.data.settings, &state.disabled_plugins);
+        }
+        ui.theme = theme;
         let app = Box::new(App {
             hwnd,
             ui,

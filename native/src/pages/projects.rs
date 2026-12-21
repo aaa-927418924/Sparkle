@@ -415,8 +415,10 @@ pub fn draw(ui: &mut Ui, state: &mut AppState) {
             }
             ProjAction::TogglePin(id) => {
                 let key = format!("project:{id}");
-                if !state.pinned.remove(&key) {
-                    state.pinned.insert(key);
+                if let Some(pos) = state.pinned.iter().position(|k| k == &key) {
+                    state.pinned.remove(pos);
+                } else {
+                    state.pinned.push(key);
                 }
                 state.save_ui_state();
                 need_repaint = true;
@@ -913,14 +915,7 @@ pub fn draw_detail(ui: &mut Ui, state: &mut AppState, id: i64) {
                 }
             }
             ProjAction::AddTask(pid) => {
-                state.task_modal = Some(TaskModal {
-                    task_id: None,
-                    project_id: Some(pid),
-                    title: String::new(),
-                    due_date: String::new(),
-                    priority: 0,
-                    error: None,
-                });
+                state.task_modal = Some(TaskModal::new(None, Some(pid), String::new(), String::new(), 0));
             }
             ProjAction::ToggleTask(tid) => {
                 let _ = crate::db::toggle_task(&state.conn, tid);

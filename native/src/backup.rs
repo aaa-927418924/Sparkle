@@ -122,6 +122,8 @@ pub fn restore_backup(state: &mut crate::app::AppState, zip_path: &Path) -> Resu
     state.conn = crate::db::open_connection().map_err(|e| format!("DB再接続に失敗: {e}"))?;
     apply?;
     let _ = crate::db::init_db(&state.conn);
+    let _ = crate::db::delete_unused_tags(&state.conn);
+    state.wallpaper_base = None;
     state.reload_data();
     state.home.metrics.clear();
     Ok("バックアップから復元しました".into())

@@ -80,7 +80,7 @@ ONBOARDING_PAGES = {"Migration", "Setup", "Tutorial", "ExtensionGuide"}
 WINDOW_SCREEN_MARGIN = 24
 # Force a fresh top-level document after frontend changes. WebView2 keeps a
 # persistent profile, so the route itself also needs a versioned URL.
-FRONTEND_CACHE_TOKEN = "sidebar-icons-left-v5-shell-scroll-v1-legacy-sort-v1-remote-mcp-disabled-v1-native-backdrop-v15-plugins-v1-plugin-api-v5-plugin-oauth-v1-settings-categories-v2-custom-titlebar-v1-appearance-theme-file-picker-v1-plugin-page-v3-standalone-route-v1-legacy-feature-gates-v1-plugin-corner-layer-v1-wallpaper-overlay-unified-v1-native-window-system-actions-v1-theme-early-bootstrap-v1-wallpaper-preview-stable-source-v1-authoring-skill-startup-check-v1-plugin-light-theme-shell-v1-theme-components-cascade-v3-authoring-skill-fingerprint-v1"
+FRONTEND_CACHE_TOKEN = "sidebar-icons-left-v5-shell-scroll-v1-legacy-sort-v1-remote-mcp-disabled-v1-native-backdrop-v15-plugins-v1-plugin-api-v5-plugin-oauth-v1-settings-categories-v2-custom-titlebar-v1-appearance-theme-file-picker-v1-plugin-page-v3-standalone-route-v1-legacy-feature-gates-v1-plugin-corner-layer-v1-wallpaper-overlay-unified-v1-native-window-system-actions-v1-theme-early-bootstrap-v1-wallpaper-preview-stable-source-v1-authoring-skill-startup-check-v1-plugin-light-theme-shell-v1-theme-components-cascade-v3-authoring-skill-fingerprint-v1-sidebar-collapse-search-glass-v2"
 
 # DWM system backdrop values used by Windows 11.  The native material is only
 # enabled when Windows' own transparency preference is enabled; the disabled

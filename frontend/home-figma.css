@@ -1167,11 +1167,6 @@ html[data-theme="dark"] .home-page #uploadModal #uploadSave:focus-visible {
   border-radius: 14px;
 }
 
-/* Keep the focused search surface opaque so the dimming overlay cannot show through it. */
-.home-page .search-liquid {
-  background: var(--home-sidebar);
-}
-
 /* Edit dialog refinements for empty thumbnails and removable tag chips. */
 .home-page #editThumbPlaceholder {
   font-size: 11px;

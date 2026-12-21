@@ -802,6 +802,64 @@
     });
   }
 
+  const SIDEBAR_COLLAPSED_KEY = "sparkle.sidebar.collapsed";
+
+  function ensureSidebarLabels(sidebar) {
+    sidebar.querySelectorAll(".side-btn").forEach((link) => {
+      if (link.hasAttribute("aria-label")) return;
+      const label = link.querySelector(".side-label")?.textContent?.trim()
+        || link.title
+        || link.textContent.trim();
+      if (label) link.setAttribute("aria-label", label);
+    });
+  }
+
+  function setSidebarCollapsed(collapsed) {
+    document.documentElement.classList.toggle("sidebar-collapsed", collapsed);
+    try {
+      window.localStorage.setItem(SIDEBAR_COLLAPSED_KEY, String(collapsed));
+    } catch {
+      // Keep the in-page state usable if browser storage is unavailable.
+    }
+    document.querySelectorAll("[data-sidebar-toggle]").forEach((button) => {
+      const label = collapsed ? "サイドバーを展開" : "サイドバーを折りたたむ";
+      button.setAttribute("aria-expanded", String(!collapsed));
+      button.setAttribute("aria-label", label);
+      button.title = label;
+    });
+  }
+
+  function installSidebarToggle() {
+    const history = document.querySelector(".app-titlebar-history");
+    const sidebar = document.querySelector(".layout > .sidebar");
+    if (!history || !sidebar) return;
+
+    if (!sidebar.id) sidebar.id = "mainNavigation";
+    ensureSidebarLabels(sidebar);
+    if (!sidebar.dataset.labelObserver) {
+      const observer = new MutationObserver(() => ensureSidebarLabels(sidebar));
+      observer.observe(sidebar, { childList: true, subtree: true });
+      sidebar.dataset.labelObserver = "active";
+    }
+    let button = history.querySelector("[data-sidebar-toggle]");
+    if (!button) {
+      button = document.createElement("button");
+      button.className = "app-titlebar-sidebar-toggle";
+      button.type = "button";
+      button.dataset.sidebarToggle = "";
+      button.setAttribute("aria-controls", sidebar.id);
+      button.innerHTML = '<svg class="app-titlebar-sidebar-icon" viewBox="0 0 28 28" aria-hidden="true"><rect x="3.5" y="4.5" width="21" height="19" rx="3.5"/><path d="M10.5 5v18"/></svg>';
+      history.appendChild(button);
+    }
+
+    button.setAttribute("aria-controls", sidebar.id);
+    const collapsed = document.documentElement.classList.contains("sidebar-collapsed");
+    setSidebarCollapsed(collapsed);
+    button.addEventListener("click", () => {
+      setSidebarCollapsed(!document.documentElement.classList.contains("sidebar-collapsed"));
+    });
+  }
+
   function isSmallSidebarGap(event, sidebar) {
     const x = event.clientX;
     const y = event.clientY;
@@ -1040,6 +1098,7 @@
   }
 
   function installWindowInteraction() {
+    installSidebarToggle();
     installWindowDrag();
     installWindowResizeHandles();
   }

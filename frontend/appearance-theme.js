@@ -184,6 +184,15 @@
     const html = root?.document?.documentElement;
     if (!html) return normalizeSettings(null);
 
+    try {
+      html.classList.toggle(
+        "sidebar-collapsed",
+        root.localStorage.getItem("sparkle.sidebar.collapsed") === "true"
+      );
+    } catch {
+      html.classList.remove("sidebar-collapsed");
+    }
+
     const settings = readSettings(root);
     if (settings.theme === "custom") {
       html.setAttribute("data-custom-wallpaper", "active");

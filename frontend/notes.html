@@ -12,11 +12,11 @@
         }
       } catch (e) {}
     </script>
-    <script src="appearance-theme.js?v=appearance-theme-v9-stable-preview"></script>
+    <script src="appearance-theme.js?v=appearance-theme-v10-sidebar-collapse"></script>
     <script src="plugin-theme.js?v=plugin-theme-v5-component-tokens"></script>
     <link rel="stylesheet" href="style.css?v=editor-tall-20260803-v1-black-background-v1-bg24273a-sidebar202231-v2" />
     <link rel="stylesheet" href="notes-figma.css?v=notes-ui-20260803-no-memo-hover-v1-black-background-v1-bg24273a-sidebar202231-v2-memo-rename-v1-plugin-theme-components-cascade-v3" />
-    <link rel="stylesheet" href="codex-shell.css?v=plugin-light-theme-shell-v1-codex-shell-20260803-no-memo-hover-v1-black-background-v1-bg24273a-sidebar202231-v2-surface-raised-202231-v2-custom-titlebar-history-v4-fixed-sidebar-icons-left-v5-compact-sidebar-v1-main-corner-v1-unified-controls-v1-flat-notes-v1-static-ui-v1-sidebar-gap-v1-no-card-lift-v1-project-borderless-v1-memo-outline-inset-v1-scrollbars-visible-v1-note-editor-corner-v1-shell-scroll-v1-sidebar-nav-icons-v1-page-transition-fade-v1-native-backdrop-v13-wallpaper-overlay-plugin-theme-components-cascade-v3" />
+    <link rel="stylesheet" href="codex-shell.css?v=plugin-light-theme-shell-v1-codex-shell-20260803-no-memo-hover-v1-black-background-v1-bg24273a-sidebar202231-v2-surface-raised-202231-v2-custom-titlebar-history-v4-fixed-sidebar-icons-left-v5-compact-sidebar-v1-main-corner-v1-unified-controls-v1-flat-notes-v1-static-ui-v1-sidebar-gap-v1-no-card-lift-v1-project-borderless-v1-memo-outline-inset-v1-scrollbars-visible-v1-note-editor-corner-v1-shell-scroll-v1-sidebar-nav-icons-v1-page-transition-fade-v1-native-backdrop-v13-wallpaper-overlay-plugin-theme-components-cascade-v3-sidebar-collapse-icon-v4" />
     <script>document.documentElement.setAttribute("data-theme", "dark");
       try { localStorage.removeItem("sparkle.titlebarMode"); } catch (e) {}
     </script>
@@ -48,9 +48,9 @@
     </header>
     <div class="layout">
       <nav class="sidebar" aria-label="メインナビゲーション">
-        <a class="side-btn" title="ホーム" data-nav="home" href="/Home"><img class="icon icon-nav sidebar-page-icon" src="icons/instagram-home-feed-icon.svg" alt="" aria-hidden="true" /><span class="side-label">ホーム</span></a>
-        <a class="side-btn active" title="タスク・メモ" data-nav="memo" href="/Notes"><img class="icon icon-nav sidebar-page-icon" src="icons/check-mark-icon.svg" alt="" aria-hidden="true" /><span class="side-label">タスク・メモ</span></a>
-        <a class="side-btn" title="プロジェクト" data-nav="projects" href="/Projects"><img class="icon icon-nav sidebar-page-icon" src="icons/list-round-bullet-icon.svg" alt="" aria-hidden="true" /><span class="side-label">プロジェクト</span></a>
+        <a class="side-btn" title="ホーム" data-nav="home" href="/Home"><svg class="sidebar-page-glyph" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M3.5 10.7 12 4l8.5 6.7v8.1a1.8 1.8 0 0 1-1.8 1.8h-3.8v-6.3H9.1v6.3H5.3a1.8 1.8 0 0 1-1.8-1.8z"/></svg><span class="side-label">ホーム</span></a>
+        <a class="side-btn active" title="タスク・メモ" data-nav="memo" href="/Notes"><svg class="sidebar-page-glyph" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><rect x="4.2" y="4.2" width="15.6" height="15.6" rx="3.2"/><path d="m7.8 12.2 2.8 2.8 5.8-6.2"/></svg><span class="side-label">タスク・メモ</span></a>
+        <a class="side-btn" title="プロジェクト" data-nav="projects" href="/Projects"><svg class="sidebar-page-glyph" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><rect x="3.5" y="4" width="17" height="16" rx="3.2"/><path d="M8.5 4.5v15M11.5 9h5.5M11.5 12h5.5M11.5 15h3.5"/></svg><span class="side-label">プロジェクト</span></a>
         <div class="side-spacer"></div>
         <div class="sidebar-tools" aria-label="サイドバー操作">
           <a class="side-btn side-btn-profile" title="プロフィール" aria-label="プロフィール" data-nav="profile" href="/Profile"><img class="profile-avatar" id="profileAvatar" src="/icon.png" alt="" /><span class="side-username" id="sidebarUsername"></span></a>
@@ -194,7 +194,7 @@
     <script src="pins.js?v=pins-ui-20261104-legacy-feature-gates-v1"></script>
     <script src="vendor/marked.min.js?v=12.0.0"></script>
     <script src="notes.js?v=notes-ui-20260803-remote-latency-v1-memo-rename-v1"></script>
-    <script src="codex-shell.js?v=codex-shell-20260821-clipboard-v2-custom-titlebar-history-v2-sidebar-shift-click-v1-native-backdrop-v7"></script>
+    <script src="codex-shell.js?v=codex-shell-20260821-clipboard-v2-custom-titlebar-history-v2-sidebar-shift-click-v1-native-backdrop-v7-sidebar-collapse-v1"></script>
     <script src="page-transition.js?v=page-swipe-20260821-focus-safe-v1"></script>
       <script src="plugin-ui.js?v=plugin-ui-api-v6-standalone-route-v5-session-storage-plugin-theme-context-v1"></script>
   </body>

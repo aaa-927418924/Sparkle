@@ -1,88 +1,177 @@
 ---
 name: sparkle-plugin-author
-description: Create only ZIP-importable plugins for Sparkle. Never modify or build Sparkle itself.
+description: Create ZIP-importable Rust plugins for Sparkle Native, or port legacy HTML plugins to the Rust plugin format. Never modify or build Sparkle itself.
 ---
 
-# Sparkle plugin author
+# Sparkle Rust プラグイン作成ガイド
 
-Create only portable plugins that Sparkle can import from a ZIP with `manifest.json` at the archive root. The ZIP plugin is the deliverable; keep its unpacked package only as a reviewable source copy.
+Sparkle ネイティブ版（Rust 版 v0.5.0 以降）は **Rust プラグイン方式** を採用しています。
+旧 Python/WebView2 版の HTML プラグイン（API v1〜v5）は互換性を持たず、読み込まれません。
+このスキルでは (1) 新規 Rust プラグインの作り方、(2) 既存 HTML プラグインの移植方法 を説明します。
 
-## Non-negotiable scope
+## 守ること（スコープ）
 
-- Do not modify, patch, build, repackage, or replace Sparkle itself. Do not edit Sparkle source, frontend/backend files, its database, installed application files, or another plugin. Do not run Sparkle application build scripts such as `build_exe.bat`.
-- Keep every implementation change inside the new plugin package. Any asset compilation must also write only into that package. The final distributable must be an importable plugin ZIP, never a modified Sparkle executable or installer.
-- Use only the documented plugin API. If the requested behavior needs an API, permission, event, or host integration that plugins do not have, do not start implementing a workaround or edit the app.
-- Before implementation, honestly identify what cannot be done with the current plugin API and why. Offer practical alternatives with their limitations, then wait for the user's choice or explicit approval. If the user chooses a plugin-compatible alternative, implement that choice as a ZIP plugin. If they request a Sparkle core/API change, treat it as a separate, explicitly authorized task outside this plugin-only workflow; never bundle core changes into a plugin task.
+- Sparkle 本体のソース・ビルド成果物・データベース・設定ファイルを変更しない。変更はすべて新しいプラグインパッケージ内に閉じる。
+- 配布物は `manifest.json` が ZIP ルートに来る **ZIP プラグイン**。展開済みフォルダはレビュー用コピーとして残す。
+- プラグインにユーザー名・ドライブ文字・マシン固有の絶対パス・API キー・認証情報を含めない。
+- プラグインは「テーマ」か「機能パネル」のどちらか（併用も可）として作る。ホスト UI への CSS/JS 注入はできない。
+- 既存の Rust テーマプラグインは設定 →「テーマ」で選択、機能プラグインは設定 →「プラグイン」の一覧をクリックすると開く。
+- 対応 OS は Windows。プラグインのビルドには Rust ツールチェーン（`cargo`）を使う（テーマのみなら不要）。
 
-## Start with the plugin boundary
+# 1. Rust プラグイン作成方法
 
-1. Ask what the plugin should do and whether it is a theme or a feature panel.
-2. Use the versioned package format in references/plugin-format.md. Choose API v2
-   when the plugin needs declarative UI contributions, API v3 for clip/project
-   data, API v4 for notes/tasks, configured AI, or public HTTPS requests, and
-   API v5 for host-mediated OAuth connections.
-3. Make changes only inside a new plugin package directory. Do not edit Sparkle's source, app database, or another plugin.
-4. Use paths relative to the plugin package. Never put a user name, drive letter, machine-specific folder, credential, API key, or absolute local path in a plugin, script, test, or README.
-5. For API v2/v3/v4/v5 UI contributions, use only the allowlisted `contributes` fields
-   and stable UI IDs in references/plugin-format.md. Feature plugins must not
-   inject styles or scripts into Sparkle's host UI, query the host DOM, or depend
-   on a page's private markup. Theme plugins may use the documented
-   `plugin-pages.css` only to style sandboxed feature-panel documents.
-6. If a request needs an integration point that the documented plugin API does not provide, follow the pre-implementation reporting rule above. Never work around the limit by patching the app.
+## 1.1 パッケージ構成
 
-## Implement and package the plugin ZIP
+ZIP ルート（または単一のトップレベルフォルダ）に置く：
 
-- Build or package only the plugin. Never build Sparkle itself.
-- Keep `theme.json` declarative and use only its approved color tokens and icon modes. Sparkle automatically applies those tokens to common controls in every feature panel, so individual feature plugins do not need theme-specific code. A theme may add a root-level `plugin-pages.css` for broader styling across sandboxed panels; it cannot modify Sparkle's host UI or another plugin's code.
-- Keep feature code inside panel.html and files packaged beside it. The panel runs in an isolated frame and has no direct access to Sparkle's DOM, database, filesystem, or direct network APIs.
-- Sparkle applies the active theme's validated common colors to each feature panel and loads its optional `plugin-pages.css` automatically. A panel may also handle the sanitized `sparkle-plugin-theme` message at load and when the theme changes for plugin-specific behavior; `theme: null` means no plugin theme is active. This styling grants no data or network permission and does not expose host markup. See `references/plugin-format.md`.
-- Choose the feature panel's host presentation with `panel_display`: `dialog` (the default) opens a modal, while `page` opens in the app's main content area with a host-provided Back button. Both modes use the same isolated `panel.html` and permission bridge.
-- Keep API v2/v3/v4 UI contributions declarative. A feature plugin may add its own
-  sidebar entry, hide allowlisted host UI, reorder allowlisted navigation, and
-  apply allowlisted style properties only through `manifest.json`.
-- Treat host UI changes as reversible presentation changes. They may hide an
-  existing control, but must not disable its underlying behavior, API, or data.
-- Use a unique plugin ID and a declared priority when multiple plugins make UI
-  contributions. Do not assume that a contribution from another plugin exists.
-- Use the parent-window message bridge only for the documented notify, storage,
-  clip, project, note, task, AI, and network methods. Request each permission only when the plugin
-  needs that operation. Sparkle asks the user on first use and stores the
-  decision per plugin; the Settings plugin manager can revoke every grant.
-- Do not ask for file, shell, or database access. Sparkle mediates AI calls and
-  outbound requests; external network access is limited to public HTTPS hosts
-  and never exposes a raw DB connection or host filesystem. Explain what data
-  the plugin sends to an AI provider or network destination.
-- Validate the manifest and every relative asset path. Reject secrets, machine-specific absolute paths, and files that are not needed.
-- Preserve the user's existing files and unrelated work. Do not install the plugin or modify the user's Sparkle installation while authoring it.
-- Make the ZIP with manifest.json at the archive root. Keep a copy of the unpacked package so it can be reviewed.
-- Report the package type, its capabilities, compatibility, files changed, and how the user can import the ZIP. Separate checks actually run from checks not run.
-- Report API v2/v3/v4 contributions explicitly, including the sidebar label/icon,
-  hidden UI IDs, ordering targets, styles, and priority. Also state which
-  behavior is restored when the plugin is disabled or removed. List every
-  requested data permission and explain what the plugin does with the data.
+~~~~text
+manifest.json      必須
+theme.json         テーマプラグイン必須（"type": "theme"）
+plugin.dll         機能プラグイン必須（"type": "feature"、entry で変更可）
+~~~~
 
-## Theme contrast and component colors
+インストール先は `%APPDATA%\Sparkle\plugins\<id>\`。取り込みは
+**設定 → プラグイン →「ZIPをインポート」**。取り込んだプラグインは一覧のバッジをクリックで有効/無効を切替できる
+（`native-state.json` の `disabled_plugins` に保存）。
 
-Theme colors are selected by the plugin author. The host exposes global and
-component-specific color tokens as CSS variables; it does not automatically
-derive a light or dark palette. When changing global `text` and `surface`, also
-review the sidebar, home cards, project cards and details, task panels, memo
-cards, filter controls, action buttons, and checkboxes. Those views have
-separate optional tokens because their layouts may not use only the global
-palette. Use the full list and icon modes documented in
-`references/plugin-format.md`.
+## 1.2 manifest.json
 
-Before packaging, calculate the contrast of each visible text/background pair
-and check normal, active, hover, and completed states. Aim for at least 4.5:1
-for regular text and 3:1 for large text and icons. Fix the selected values in
-theme.json. For feature-panel components that need more than the common
-automatic styling, use only the theme's optional `plugin-pages.css` and follow
-the restricted resource rules in `references/plugin-format.md`.
+~~~~json
+{
+  "id": "ocean-night",
+  "name": "Ocean Night",
+  "version": "1.0.0",
+  "api_version": 1,
+  "engine": "rust",
+  "type": "theme",
+  "description": "A deep blue theme.",
+  "enabled": true
+}
+~~~~
 
-## Portability rules
+| フィールド | 必須 | 内容 |
+|---|---|---|
+| `id` | ○ | 一意な ID。英小文字・数字・`-`・`_` のみ。フォルダ名になる |
+| `name` | ○ | 設定画面に表示する名前 |
+| `version` | ○ | セマンティックバージョン等 |
+| `api_version` | ○ | 現在 `1` |
+| `engine` | ○ | **`"rust"` 固定**。これが無い/`html` の旧プラグインは「旧HTML形式（要移植）」として無効表示される |
+| `type` | ○ | `"theme"` または `"feature"` |
+| `entry` | feature のみ | DLL ファイル名（既定 `"plugin.dll"`）。パス区切り不可 |
+| `description` | 任意 | 説明文 |
+| `enabled` | 任意 | 既定 `true`。ユーザーが後から無効化できる |
 
-- Keep the skill and plugin package portable across operating systems. Use paths relative to the package; never assume a drive letter or user name.
-- Use Path.home(), os.path.expanduser, or the relevant environment variable when code truly needs a user directory. Respect CODEX_HOME, XDG_CONFIG_HOME, CLAUDE_CONFIG_DIR, and HOME where applicable.
-- Use pathlib or URL-relative references instead of concatenating operating-system-specific separators.
-- Do not put a machine's runtime plugin directory in the plugin package. Sparkle chooses that directory for the current installation.
-- Keep SKILL.md, examples, scripts, and the generated plugin independent of a specific terminal, shell, operating system, or user account.
+## 1.3 テーマプラグイン（コンパイル不要）
+
+`theme.json` に色トークンを書く：
+
+~~~~json
+{
+  "colors": {
+    "background": "#171A22",
+    "sidebar": "#12151B",
+    "surface": "#1D212B",
+    "surfaceRaised": "#242934",
+    "surfaceHover": "#2B323F",
+    "surfaceActive": "#343C4B",
+    "border": "#323A47",
+    "borderStrong": "#485266",
+    "text": "#E6E3DC",
+    "muted": "#A9A8A2",
+    "accent": "#E7B76C",
+    "accentSoft": "#3B3224",
+    "danger": "#DB7A5C"
+  }
+}
+~~~~
+
+- 値は `#RRGGBB` または `#RRGGBBAA`（A は不透明度）。`background` の明るさからダーク/ライトを自動判定する。
+- 指定したトークンだけ組込みテーマ（Catppuccin 系ダーク）に上書きされる。未指定はそのまま。
+- 設定 →「テーマ」→「適用するテーマ」に `name（Rustテーマ）` として現れ、選ぶと即時適用される。
+- コントラストは本文 4.5:1、大きめ文字・アイコン 3:1 以上を目安に確認すること。
+
+## 1.4 機能プラグイン（Rust cdylib）
+
+Rust プラグインは **C ABI v1** をエクスポートする `cdylib`。ホストが
+`entry` の DLL を読み込み、パネルを開いたときに `sparkle_plugin_panel()` を 1 回呼ぶ。
+
+エクスポート必須シンボル（`unsafe extern "C"`）:
+
+~~~~rust
+// ABI バージョン。現在は 1 を返す。
+#[no_mangle]
+pub extern "C" fn sparkle_plugin_abi_version() -> u32 { 1 }
+
+// UTF-8 の NUL 終端 JSON を返す。文字列はプラグイン側で 'static に保持する。
+// {"title": "パネル見出し", "body": "本文（\\n で改行、長文は自動折返し）"}
+#[no_mangle]
+pub extern "C" fn sparkle_plugin_panel() -> *const std::ffi::c_char { ... }
+~~~~
+
+`Cargo.toml` の最小例：
+
+~~~~toml
+[package]
+name = "sparkle-plugin-wordcount"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib"]
+~~~~
+
+実装例（標準ライブラリのみ、依存なし）：
+
+~~~~rust
+use std::ffi::c_char;
+
+static PANEL: std::sync::OnceLock<std::ffi::CString> = std::sync::OnceLock::new();
+
+#[no_mangle]
+pub extern "C" fn sparkle_plugin_abi_version() -> u32 { 1 }
+
+#[no_mangle]
+pub extern "C" fn sparkle_plugin_panel() -> *const c_char {
+    let c = PANEL.get_or_init(|| {
+        let body = "このパネルは Rust プラグインから生成されています。\n2行目も表示できます。";
+        let json = format!("{{\"title\":\"サンプルプラグイン\",\"body\":\"{}\"}}", body.replace('\n', "\\n"));
+        std::ffi::CString::new(json).unwrap()
+    });
+    c.as_ptr()
+}
+~~~~
+
+- `cargo build --release` で `target/release/sparkle_plugin_<name>.dll` ができるので、`plugin.dll` にリネームして `manifest.json` と一緒に ZIP 化する（`"type": "feature"`、`"engine": "rust"`、任意で `"entry": "plugin.dll"`）。
+- ホストは DLL をプロセス終了までアンロードしない（プラグイン内のグローバル状態は保持される）。DLL を差し替えるときは Sparkle を再起動する。
+- パネル応答は `{"title": string, "body": string}` の JSON のみ。HTML は解釈されない。外部通信・DB アクセスが必要な処理はプラグイン側の責任で行い、失敗時は `body` にエラーメッセージを返す。
+- パネルを開けない場合はエラー理由がカードに赤字で表示される（ABI 不一致、シンボル不足、DLL 不在など）。
+
+## 1.5 ZIP 化と取り込み
+
+1. `manifest.json`（と `theme.json` または `plugin.dll`）をフォルダ直下に置き、その中身を ZIP のルートにする。
+2. Sparkle の 設定 →「プラグイン」→「ZIPをインポート」で選ぶ。
+3. 旧 HTML 形式の manifest（`engine` なし、または `"engine": "html"`）はインポート時に拒否される。
+4. テーマは 設定 →「テーマ」で選択、機能プラグインは 設定 →「プラグイン」の行をクリックで開く。
+
+# 2. 既存HTMLプラグイン移植方法
+
+旧プラグインは `manifest.json`（`api_version` 1〜5）＋ `theme.json` / `panel.html` 構成。
+ネイティブ版には WebView・HTML レンダラ・旧 JS ブリッジ（`sparkle-plugin-*` メッセージ、権限 API）は無い。
+機能ごとに次のどちらかへ移植する。
+
+| 旧プラグインの種類 | 移植先 | やること |
+|---|---|---|
+| テーマ（`theme.json` + `plugin-pages.css`） | Rust テーマプラグイン | `manifest.json` に `"engine":"rust"` を追加（`type` は `"theme"` のまま）。`theme.json` の色を §1.3 のトークン名へ対応付け。`plugin-pages.css` はパネルが無いため破棄する |
+| サイドバー/ダイアログ型の機能（`panel.html` + JS） | Rust 機能プラグイン（DLL） | UI ロジックを Rust に書き直し、`sparkle_plugin_panel()` が返す `{title, body}` として結果を表示する。`panel.html` は使わない |
+| AI チャット等のホスト API 利用プラグイン | Rust 機能プラグイン | 旧 JS ブリッジ（`clips.read` 等）は存在しない。必要なデータ取得・処理をプラグイン側 Rust で実装し、結果をパネル本文に整形する |
+
+手順:
+
+1. 旧パッケージをコピーし、新しいフォルダ（例 `plugins/<id>-native/`）を作る。旧フォルダは書き換えず残してよい。
+2. `manifest.json` を書き換える：`"engine": "rust"` を追加し、不要な `permissions`・`contributes`・`panel_display` を削除。`version` は上げる（例 `major+1.0.0`）。
+3. テーマなら `theme.json` のキーを §1.3 に合わせる（`background`→`background`、`surface`→`surface`、`text`→`text` など。旧トークンのうち未対応のものは近い色へ）。CSS は削除。
+4. 機能なら `panel.html` の表示内容・処理を Rust の `sparkle_plugin_panel()` に移植する。画面は「見出し＋テキスト本文」のみ。ボタンや複雑な UI が必要なら、結果をテキストで提示する形に再設計する。
+5. `cargo build --release` → DLL を `plugin.dll` にリネーム → manifest と一緒に ZIP 化。
+6. Sparkle で ZIP をインポートし、設定 →「プラグイン」で有効/無効、テーマは 設定 →「テーマ」で適用を確認する。
+
+旧プラグインをそのまま `plugins/` に置いた場合も、設定 →「プラグイン」に「旧HTML形式（要移植）」として表示される（実行はされない）。
